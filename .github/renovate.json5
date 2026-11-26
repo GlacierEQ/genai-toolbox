@@ -8,21 +8,124 @@
     ':prHourlyLimitNone',
     ':preserveSemverRanges',
   ],
-  minimumReleaseAge: '3',
+  minimumReleaseAge: '3 days',
   rebaseWhen: 'conflicted',
+  labels: [
+    'type: process',
+  ],
   dependencyDashboardLabels: [
     'type: process',
   ],
-  "postUpdateOptions": [
-    "gomodTidy"
+  ignorePaths: [
+    'npm/**',
+  ],
+  vulnerabilityAlerts: {
+    enabled: false,
+  },
+  postUpdateOptions: [
+    'gomodTidy',
+  ],
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: [
+        '/^\\.github/workflows/.*\\.ya?ml$/',
+      ],
+      matchStrings: [
+        'hugo-version:\\s*["\']?(?<currentValue>\\d+\\.\\d+\\.\\d+)["\']?',
+      ],
+      depNameTemplate: 'gohugoio/hugo',
+      datasourceTemplate: 'github-releases',
+      extractVersionTemplate: '^v?(?<version>.*)$',
+    },
   ],
   packageRules: [
+    {
+      groupName: 'Hugo',
+      matchPackageNames: [
+        'gohugoio/hugo',
+      ],
+      // Hugo >= 0.170.0 removed built-in LibSass and requires standalone Dart Sass.
+      allowedVersions: '< 0.170.0',
+    },
     {
       groupName: 'GitHub Actions',
       matchManagers: [
         'github-actions',
       ],
       pinDigests: true,
+    },
+    {
+      groupName: 'Go',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        '!docs/**',
+        '!.hugo/**',
+      ],
+    },
+    {
+      matchManagers: [
+        'gomod',
+      ],
+      matchPackageNames: [
+        'github.com/gocql/gocql',
+      ],
+      allowedVersions: '< 2.0.0',
+    },
+    {
+      groupName: 'Go Samples',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'docs/**',
+        '.hugo/**',
+      ],
+    },
+    {
+      groupName: 'Node',
+      matchManagers: [
+        'npm',
+      ],
+      matchUpdateTypes: [
+        'minor',
+        'patch',
+      ],
+      matchFileNames: [
+        '!docs/**',
+      ],
+    },
+    {
+      groupName: 'Node Samples',
+      matchManagers: [
+        'npm',
+      ],
+      // Explicitly match the sample directories
+      matchFileNames: [
+        'docs/**',
+      ],
+    },
+    {
+      groupName: 'Pip',
+      matchManagers: [
+        'pep621',
+        'pip_requirements',
+      ],
+      matchFileNames: [
+        '!docs/**',
+      ],
+    },
+    {
+      groupName: 'Python Samples',
+      matchManagers: [
+        'pip_requirements',
+      ],
+      // Explicitly match the sample directories
+      matchFileNames: [
+        'docs/**',
+      ],
     },
   ],
 }

@@ -18,60 +18,28 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
+	"net/http"
 
-	"github.com/googleapis/genai-toolbox/internal/server/mcp/jsonrpc"
-	mcputil "github.com/googleapis/genai-toolbox/internal/server/mcp/util"
-	v20241105 "github.com/googleapis/genai-toolbox/internal/server/mcp/v20241105"
-	v20250326 "github.com/googleapis/genai-toolbox/internal/server/mcp/v20250326"
-	"github.com/googleapis/genai-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/group"
+	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
+	mcputil "github.com/googleapis/mcp-toolbox/internal/server/mcp/util"
+	v20241105 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20241105"
+	v20250326 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20250326"
+	v20250618 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20250618"
+	v20251125 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20251125"
+	v20260728 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20260728"
+	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 )
 
-// LATEST_PROTOCOL_VERSION is the latest version of the MCP protocol supported.
-// Update the version used in InitializeResponse when this value is updated.
-const LATEST_PROTOCOL_VERSION = v20250326.PROTOCOL_VERSION
+// ProtocolOptions contains configuration passed during server initialization to protocol handlers.
+type ProtocolOptions struct {
+	DisableExt []string
+}
 
-// SUPPORTED_PROTOCOL_VERSIONS is the MCP protocol versions that are supported.
-var SUPPORTED_PROTOCOL_VERSIONS = []string{v20241105.PROTOCOL_VERSION, v20250326.PROTOCOL_VERSION}
-
-// InitializeResponse runs capability negotiation and protocol version agreement.
-// This is the Initialization phase of the lifecycle for MCP client-server connections.
-// Always start with the latest protocol version supported.
-func InitializeResponse(ctx context.Context, id jsonrpc.RequestId, body []byte, toolboxVersion string) (any, string, error) {
-	var req mcputil.InitializeRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		err = fmt.Errorf("invalid mcp initialize request: %w", err)
-		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), "", err
-	}
-
-	var protocolVersion string
-	v := req.Params.ProtocolVersion
-	if slices.Contains(SUPPORTED_PROTOCOL_VERSIONS, v) {
-		protocolVersion = v
-	} else {
-		protocolVersion = LATEST_PROTOCOL_VERSION
-	}
-
-	toolsListChanged := false
-	result := mcputil.InitializeResult{
-		ProtocolVersion: protocolVersion,
-		Capabilities: mcputil.ServerCapabilities{
-			Tools: &mcputil.ListChanged{
-				ListChanged: &toolsListChanged,
-			},
-		},
-		ServerInfo: mcputil.Implementation{
-			Name:    mcputil.SERVER_NAME,
-			Version: toolboxVersion,
-		},
-	}
-	res := jsonrpc.JSONRPCResponse{
-		Jsonrpc: jsonrpc.JSONRPC_VERSION,
-		Id:      id,
-		Result:  result,
-	}
-
-	return res, protocolVersion, nil
+// InitializeProtocols performs version-specific protocol setup across all supported MCP versions.
+func InitializeProtocols(opts ProtocolOptions) {
+	v20260728.Initialize(opts.DisableExt)
 }
 
 // NotificationHandler process notifications request. It MUST NOT send a response.
@@ -81,19 +49,31 @@ func NotificationHandler(ctx context.Context, body []byte) error {
 	if err := json.Unmarshal(body, &notification); err != nil {
 		return fmt.Errorf("invalid notification request: %w", err)
 	}
+	// Since we do not enforce notifications, we do not need to check the
+	// `Mcp-Method` header here
 	return nil
 }
 
 // ProcessMethod returns a response for the request.
 // This is the Operation phase of the lifecycle for MCP client-server connections.
-func ProcessMethod(ctx context.Context, mcpVersion string, id jsonrpc.RequestId, method string, toolset tools.Toolset, tools map[string]tools.Tool, body []byte) (any, error) {
+func ProcessMethod(ctx context.Context, mcpVersion string, id jsonrpc.RequestId, method string, g group.Group, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
+	enableDraft, ok := util.EnableDraftSpecsFromContext(ctx)
+	if !ok {
+		err := fmt.Errorf("unable to retrieve enableDraftSpecs from context")
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
 	switch mcpVersion {
-	case v20250326.PROTOCOL_VERSION:
-		return v20250326.ProcessMethod(ctx, id, method, toolset, tools, body)
-	case v20241105.PROTOCOL_VERSION:
-		return v20241105.ProcessMethod(ctx, id, method, toolset, tools, body)
+	case mcputil.VERSION_20260728:
+		return v20260728.ProcessMethod(ctx, id, method, g, primitiveMgr, body, header)
+	case mcputil.VERSION_20251125:
+		return v20251125.ProcessMethod(ctx, id, method, g, primitiveMgr, body, header)
+	case mcputil.VERSION_20250618:
+		return v20250618.ProcessMethod(ctx, id, method, g, primitiveMgr, body, header)
+	case mcputil.VERSION_20250326:
+		return v20250326.ProcessMethod(ctx, id, method, g, primitiveMgr, body, header)
+	case "", mcputil.VERSION_20241105:
+		return v20241105.ProcessMethod(ctx, id, method, g, primitiveMgr, body, header)
 	default:
-		err := fmt.Errorf("invalid protocol version: %s", mcpVersion)
-		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+		return jsonrpc.NewUnsupportedProtocolVersionError(id, mcpVersion, enableDraft)
 	}
 }

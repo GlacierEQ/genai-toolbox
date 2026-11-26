@@ -1,271 +1,189 @@
-sources:
-    cloudsql-mssql-source:
-        kind: cloud-sql-mssql
-        project: ${CLOUD_SQL_MSSQL_PROJECT}
-        region: ${CLOUD_SQL_MSSQL_REGION}
-        instance: ${CLOUD_SQL_MSSQL_INSTANCE}
-        database: ${CLOUD_SQL_MSSQL_DATABASE}
-        ipAddress: ${CLOUD_SQL_MSSQL_IP_ADDRESS}
-        user: ${CLOUD_SQL_MSSQL_USER}
-        password: ${CLOUD_SQL_MSSQL_PASSWORD}
+# Copyright 2025 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+kind: source
+name: cloudsql-mssql-source
+type: cloud-sql-mssql
+project: ${CLOUD_SQL_MSSQL_PROJECT}
+region: ${CLOUD_SQL_MSSQL_REGION}
+instance: ${CLOUD_SQL_MSSQL_INSTANCE}
+database: ${CLOUD_SQL_MSSQL_DATABASE}
+user: ${CLOUD_SQL_MSSQL_USER}
+password: ${CLOUD_SQL_MSSQL_PASSWORD}
+ipType: ${CLOUD_SQL_MSSQL_IP_TYPE:public}
+---
+kind: source
+name: cloud-sql-admin-source
+type: cloud-sql-admin
+defaultProject: ${CLOUD_SQL_MSSQL_PROJECT:}
+---
+kind: source
+name: cloud-monitoring-source
+type: cloud-monitoring
+---
+kind: tool
+name: execute_sql
+type: mssql-execute-sql
+source: cloudsql-mssql-source
+description: Use this tool to execute SQL.
+---
+kind: tool
+name: list_tables
+type: mssql-list-tables
+source: cloudsql-mssql-source
+description: Lists detailed schema information (object type, columns, constraints, indexes, triggers, comment) as JSON for user-created tables (ordinary or partitioned). Filters by a comma-separated list of names. If names are omitted, lists all tables in user schemas.
+---
+kind: tool
+name: get_system_metrics
+type: cloud-monitoring-query-prometheus
+source: cloud-monitoring-source
+description: |
+  Fetches system level cloudmonitoring data (timeseries metrics) for a SqlServer instance using a PromQL query. Take projectId and instanceId from the user for which the metrics timeseries data needs to be fetched.
+  To use this tool, you must provide the Google Cloud `projectId` and a PromQL `query`.
+  
+  Generate PromQL `query` for SqlServer system metrics. Use the provided metrics and rules to construct queries, Get the labels like `instance_id` from user intent.
+  
+  Defaults:
+  1. Interval: Use a default interval of `5m` for `_over_time` aggregation functions unless a different window is specified by the user.
+  
+  PromQL Query Examples:
+  1. Basic Time Series: `avg_over_time({"__name__"="cloudsql.googleapis.com/database/cpu/utilization","monitored_resource"="cloudsql_database","project_id"="my-projectId","database_id"="my-projectId:my-instanceId"}[5m])`
+  2. Top K: `topk(30, avg_over_time({"__name__"="cloudsql.googleapis.com/database/cpu/utilization","monitored_resource"="cloudsql_database","project_id"="my-projectId","database_id"="my-projectId:my-instanceId"}[5m]))`
+  3. Mean: `avg(avg_over_time({"__name__"="cloudsql.googleapis.com/database/cpu/utilization","monitored_resource"="cloudsql_database","project_id"="my-projectId","database_id"="my-projectId:my-instanceId"}[5m]))`
+  4. Minimum: `min(min_over_time({"__name__"="cloudsql.googleapis.com/database/cpu/utilization","monitored_resource"="cloudsql_database","project_id"="my-projectId","database_id"="my-projectId:my-instanceId"}[5m]))`
+  5. Maximum: `max(max_over_time({"__name__"="cloudsql.googleapis.com/database/cpu/utilization","monitored_resource"="cloudsql_database","project_id"="my-projectId","database_id"="my-projectId:my-instanceId"}[5m]))`
+  6. Sum: `sum(avg_over_time({"__name__"="cloudsql.googleapis.com/database/cpu/utilization","monitored_resource"="cloudsql_database","project_id"="my-projectId","database_id"="my-projectId:my-instanceId"}[5m]))`
+  7. Count streams: `count(avg_over_time({"__name__"="cloudsql.googleapis.com/database/cpu/utilization","monitored_resource"="cloudsql_database","project_id"="my-projectId","database_id"="my-projectId:my-instanceId"}[5m]))`
+  8. Percentile with groupby on database_id: `quantile by ("database_id")(0.99,avg_over_time({"__name__"="cloudsql.googleapis.com/database/cpu/utilization","monitored_resource"="cloudsql_database","project_id"="my-projectId","database_id"="my-projectId:my-instanceId"}[5m]))`
+  
+  Available Metrics List: metricname. description. monitored resource. labels. database_id is actually the instance id and the format is `project_id:instance_id`. 
+  1. `cloudsql.googleapis.com/database/cpu/utilization`: Current CPU utilization as a percentage of the reserved CPU. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  2. `cloudsql.googleapis.com/database/memory/usage`: RAM usage in bytes, excluding buffer/cache. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  3. `cloudsql.googleapis.com/database/memory/total_usage`: Total RAM usage in bytes, including buffer/cache. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  4. `cloudsql.googleapis.com/database/disk/bytes_used`: Data utilization in bytes. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  5. `cloudsql.googleapis.com/database/disk/quota`: Maximum data disk size in bytes. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  6. `cloudsql.googleapis.com/database/disk/read_ops_count`: Delta count of data disk read IO operations. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  7. `cloudsql.googleapis.com/database/disk/write_ops_count`: Delta count of data disk write IO operations. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  8. `cloudsql.googleapis.com/database/network/received_bytes_count`: Delta count of bytes received through the network. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  9. `cloudsql.googleapis.com/database/network/sent_bytes_count`: Delta count of bytes sent through the network. `cloudsql_database`. `destination`, `database`, `project_id`, `database_id`.
+  10. `cloudsql.googleapis.com/database/sqlserver/memory/buffer_cache_hit_ratio`: Current percentage of pages found in the buffer cache without reading from disk. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  11. `cloudsql.googleapis.com/database/sqlserver/memory/memory_grants_pending`: Current number of processes waiting for a workspace memory grant. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  12. `cloudsql.googleapis.com/database/sqlserver/memory/free_list_stall_count`: Total number of requests that waited for a free page. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  13. `cloudsql.googleapis.com/database/swap/pages_swapped_in_count`: Total count of pages swapped in from disk since the system was booted. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  14. `cloudsql.googleapis.com/database/swap/pages_swapped_out_count`: Total count of pages swapped out to disk since the system was booted. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  15. `cloudsql.googleapis.com/database/sqlserver/memory/checkpoint_page_count`: Total number of pages flushed to disk by a checkpoint. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  16. `cloudsql.googleapis.com/database/sqlserver/memory/lazy_write_count`: Total number of buffers written by the buffer manager's lazy writer. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  17. `cloudsql.googleapis.com/database/sqlserver/memory/page_life_expectancy`: Current number of seconds a page will stay in the buffer pool. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  18. `cloudsql.googleapis.com/database/sqlserver/memory/page_operation_count`: Total number of physical database page reads or writes. `cloudsql_database`. `operation`, `database`, `project_id`, `database_id`.
+  19. `cloudsql.googleapis.com/database/sqlserver/transactions/page_split_count`: Total number of page splits from overflowing index pages. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  20. `cloudsql.googleapis.com/database/sqlserver/transactions/deadlock_count`: Total number of lock requests that resulted in a deadlock. `cloudsql_database`. `locked_resource`, `database`, `project_id`, `database_id`.
+  21. `cloudsql.googleapis.com/database/sqlserver/transactions/transaction_count`: Total number of transactions started. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  22. `cloudsql.googleapis.com/database/sqlserver/transactions/batch_request_count`: Total number of Transact-SQL command batches received. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  23. `cloudsql.googleapis.com/database/sqlserver/transactions/sql_compilation_count`: Total number of SQL compilations. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  24. `cloudsql.googleapis.com/database/sqlserver/transactions/sql_recompilation_count`: Total number of SQL recompilations. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  25. `cloudsql.googleapis.com/database/sqlserver/connections/processes_blocked`: Current number of blocked processes. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  26. `cloudsql.googleapis.com/database/sqlserver/transactions/lock_wait_time`: Total time lock requests were waiting for locks. `cloudsql_database`. `locked_resource`, `database`, `project_id`, `database_id`.
+  27. `cloudsql.googleapis.com/database/sqlserver/transactions/lock_wait_count`: Total number of lock requests that required the caller to wait. `cloudsql_database`. `locked_resource`, `database`, `project_id`, `database_id`.
+  28. `cloudsql.googleapis.com/database/network/connections`: Number of connections to databases on the instance. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  29. `cloudsql.googleapis.com/database/sqlserver/connections/login_attempt_count`: Total number of login attempts since the last server restart. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  30. `cloudsql.googleapis.com/database/sqlserver/connections/logout_count`: Total number of logout operations since the last server restart. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  31. `cloudsql.googleapis.com/database/sqlserver/connections/connection_reset_count`: Total number of logins started from the connection pool since the last server restart. `cloudsql_database`. `database`, `project_id`, `database_id`.
+  32. `cloudsql.googleapis.com/database/sqlserver/transactions/full_scan_count`: Total number of unrestricted full scans (base-table or full-index). `cloudsql_database`. `database`, `project_id`, `database_id`.
+---
+kind: tool
+name: restore_backup
+type: cloud-sql-restore-backup
+source: cloud-sql-admin-source
+---
+kind: tool
+name: clone_instance
+type: cloud-sql-clone-instance
+source: cloud-sql-admin-source
+---
+kind: tool
+name: get_instance
+type: cloud-sql-get-instance
+source: cloud-sql-admin-source
+---
+kind: tool
+name: list_instances
+type: cloud-sql-list-instances
+source: cloud-sql-admin-source
+---
+kind: tool
+name: create_database
+type: cloud-sql-create-database
+source: cloud-sql-admin-source
+---
+kind: tool
+name: list_databases
+type: cloud-sql-list-databases
+source: cloud-sql-admin-source
+---
+kind: tool
+name: create_user
+type: cloud-sql-create-users
+source: cloud-sql-admin-source
+---
+kind: tool
+name: create_backup
+type: cloud-sql-create-backup
+source: cloud-sql-admin-source
+---
+kind: tool
+name: create_instance
+type: cloud-sql-mssql-create-instance
+source: cloud-sql-admin-source
+---
+kind: tool
+name: wait_for_operation
+type: cloud-sql-wait-for-operation
+source: cloud-sql-admin-source
+multiplier: 4
+---
+kind: group
+name: admin
+description: Use these skills when you need to provision new Cloud SQL for SQL Server instances, create databases and users, and monitor the progress of long-running operations.
 tools:
-    execute_sql:
-        kind: mssql-execute-sql
-        source: cloud-sql-mssql-source
-        description: Use this tool to execute SQL.
-
-    list_tables:
-        kind: mssql-sql
-        source: cloudsql-mssql-source
-        description: "Lists detailed schema information (object type, columns, constraints, indexes, triggers, comment) as JSON for user-created tables (ordinary or partitioned). Filters by a comma-separated list of names. If names are omitted, lists all tables in user schemas."
-        statement: |
-            WITH table_info AS (
-                SELECT
-                    t.object_id AS table_oid,
-                    s.name AS schema_name,
-                    t.name AS table_name,
-                    dp.name AS table_owner, -- Schema's owner principal name
-                    CAST(ep.value AS NVARCHAR(MAX)) AS table_comment, -- Cast for JSON compatibility
-                    CASE
-                        WHEN EXISTS ( -- Check if the table has more than one partition for any of its indexes or heap
-                            SELECT 1 FROM sys.partitions p
-                            WHERE p.object_id = t.object_id AND p.partition_number > 1
-                        ) THEN 'PARTITIONED TABLE'
-                        ELSE 'TABLE'
-                    END AS object_type_detail
-                FROM
-                    sys.tables t
-                INNER JOIN
-                    sys.schemas s ON t.schema_id = s.schema_id
-                LEFT JOIN
-                    sys.database_principals dp ON s.principal_id = dp.principal_id
-                LEFT JOIN
-                    sys.extended_properties ep ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = 'MS_Description'
-                WHERE
-                    t.type = 'U' -- User tables
-                    AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest', 'db_owner', 'db_accessadmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_ddladmin', 'db_denydatareader', 'db_denydatawriter', 'db_securityadmin')
-                    AND (@table_names IS NULL OR LTRIM(RTRIM(@table_names)) = '' OR t.name IN (SELECT LTRIM(RTRIM(value)) FROM STRING_SPLIT(@table_names, ',')))
-            ),
-            columns_info AS (
-                SELECT
-                    c.object_id AS table_oid,
-                    c.name AS column_name,
-                    CONCAT(
-                        UPPER(TY.name), -- Base type name
-                        CASE
-                            WHEN TY.name IN ('char', 'varchar', 'nchar', 'nvarchar', 'binary', 'varbinary') THEN
-                                CONCAT('(', IIF(c.max_length = -1, 'MAX', CAST(c.max_length / CASE WHEN TY.name IN ('nchar', 'nvarchar') THEN 2 ELSE 1 END AS VARCHAR(10))), ')')
-                            WHEN TY.name IN ('decimal', 'numeric') THEN
-                                CONCAT('(', c.precision, ',', c.scale, ')')
-                            WHEN TY.name IN ('datetime2', 'datetimeoffset', 'time') THEN
-                                CONCAT('(', c.scale, ')')
-                            ELSE ''
-                        END
-                    ) AS data_type,
-                    c.column_id AS column_ordinal_position,
-                    IIF(c.is_nullable = 0, CAST(1 AS BIT), CAST(0 AS BIT)) AS is_not_nullable,
-                    dc.definition AS column_default,
-                    CAST(epc.value AS NVARCHAR(MAX)) AS column_comment
-                FROM
-                    sys.columns c
-                JOIN
-                    table_info ti ON c.object_id = ti.table_oid
-                JOIN
-                    sys.types TY ON c.user_type_id = TY.user_type_id AND TY.is_user_defined = 0 -- Ensure we get base types
-                LEFT JOIN
-                    sys.default_constraints dc ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
-                LEFT JOIN
-                    sys.extended_properties epc ON epc.major_id = c.object_id AND epc.minor_id = c.column_id AND epc.class = 1 AND epc.name = 'MS_Description'
-            ),
-            constraints_info AS (
-                -- Primary Keys & Unique Constraints
-                SELECT
-                    kc.parent_object_id AS table_oid,
-                    kc.name AS constraint_name,
-                    REPLACE(kc.type_desc, '_CONSTRAINT', '') AS constraint_type, -- 'PRIMARY_KEY', 'UNIQUE'
-                    STUFF((SELECT ', ' + col.name
-                        FROM sys.index_columns ic
-                        JOIN sys.columns col ON ic.object_id = col.object_id AND ic.column_id = col.column_id
-                        WHERE ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id
-                        ORDER BY ic.key_ordinal
-                        FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, '') AS constraint_columns,
-                    NULL AS foreign_key_referenced_table,
-                    NULL AS foreign_key_referenced_columns,
-                    CASE kc.type
-                        WHEN 'PK' THEN 'PRIMARY KEY (' + STUFF((SELECT ', ' + col.name FROM sys.index_columns ic JOIN sys.columns col ON ic.object_id = col.object_id AND ic.column_id = col.column_id WHERE ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id ORDER BY ic.key_ordinal FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, '') + ')'
-                        WHEN 'UQ' THEN 'UNIQUE (' + STUFF((SELECT ', ' + col.name FROM sys.index_columns ic JOIN sys.columns col ON ic.object_id = col.object_id AND ic.column_id = col.column_id WHERE ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id ORDER BY ic.key_ordinal FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, '') + ')'
-                    END AS constraint_definition
-                FROM sys.key_constraints kc
-                JOIN table_info ti ON kc.parent_object_id = ti.table_oid
-                UNION ALL
-                -- Foreign Keys
-                SELECT
-                    fk.parent_object_id AS table_oid,
-                    fk.name AS constraint_name,
-                    'FOREIGN KEY' AS constraint_type,
-                    STUFF((SELECT ', ' + pc.name
-                        FROM sys.foreign_key_columns fkc
-                        JOIN sys.columns pc ON fkc.parent_object_id = pc.object_id AND fkc.parent_column_id = pc.column_id
-                        WHERE fkc.constraint_object_id = fk.object_id
-                        ORDER BY fkc.constraint_column_id
-                        FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, '') AS constraint_columns,
-                    SCHEMA_NAME(rt.schema_id) + '.' + OBJECT_NAME(fk.referenced_object_id) AS foreign_key_referenced_table,
-                    STUFF((SELECT ', ' + rc.name
-                        FROM sys.foreign_key_columns fkc
-                        JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id
-                        WHERE fkc.constraint_object_id = fk.object_id
-                        ORDER BY fkc.constraint_column_id
-                        FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, '') AS foreign_key_referenced_columns,
-                    OBJECT_DEFINITION(fk.object_id) AS constraint_definition
-                FROM sys.foreign_keys fk
-                JOIN sys.tables rt ON fk.referenced_object_id = rt.object_id
-                JOIN table_info ti ON fk.parent_object_id = ti.table_oid
-                UNION ALL
-                -- Check Constraints
-                SELECT
-                    cc.parent_object_id AS table_oid,
-                    cc.name AS constraint_name,
-                    'CHECK' AS constraint_type,
-                    NULL AS constraint_columns, -- Definition includes column context
-                    NULL AS foreign_key_referenced_table,
-                    NULL AS foreign_key_referenced_columns,
-                    cc.definition AS constraint_definition
-                FROM sys.check_constraints cc
-                JOIN table_info ti ON cc.parent_object_id = ti.table_oid
-            ),
-            indexes_info AS (
-                SELECT
-                    i.object_id AS table_oid,
-                    i.name AS index_name,
-                    i.type_desc AS index_method, -- CLUSTERED, NONCLUSTERED, XML, etc.
-                    i.is_unique,
-                    i.is_primary_key AS is_primary,
-                    STUFF((SELECT ', ' + c.name
-                        FROM sys.index_columns ic
-                        JOIN sys.columns c ON i.object_id = c.object_id AND ic.column_id = c.column_id
-                        WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
-                        ORDER BY ic.key_ordinal
-                        FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, '') AS index_columns,
-                    (
-                        'COLUMNS: (' + ISNULL(STUFF((SELECT ', ' + c.name + CASE WHEN ic.is_descending_key = 1 THEN ' DESC' ELSE '' END
-                                                FROM sys.index_columns ic
-                                                JOIN sys.columns c ON i.object_id = c.object_id AND ic.column_id = c.column_id
-                                                WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
-                                                ORDER BY ic.key_ordinal FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, ''), 'N/A') + ')' +
-                        ISNULL(CHAR(13)+CHAR(10) + 'INCLUDE: (' + STUFF((SELECT ', ' + c.name
-                                                FROM sys.index_columns ic
-                                                JOIN sys.columns c ON i.object_id = c.object_id AND ic.column_id = c.column_id
-                                                WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1
-                                                ORDER BY ic.index_column_id FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, '') + ')', '') +
-                        ISNULL(CHAR(13)+CHAR(10) + 'FILTER: (' + i.filter_definition + ')', '')
-                    ) AS index_definition_details
-                FROM
-                    sys.indexes i
-                JOIN
-                    table_info ti ON i.object_id = ti.table_oid
-                WHERE i.type <> 0 -- Exclude Heaps
-                AND i.name IS NOT NULL -- Exclude unnamed heap indexes; named indexes (PKs are often named) are preferred.
-            ),
-            triggers_info AS (
-                SELECT
-                    tr.parent_id AS table_oid,
-                    tr.name AS trigger_name,
-                    OBJECT_DEFINITION(tr.object_id) AS trigger_definition,
-                    CASE tr.is_disabled WHEN 0 THEN 'ENABLED' ELSE 'DISABLED' END AS trigger_enabled_state
-                FROM
-                    sys.triggers tr
-                JOIN
-                    table_info ti ON tr.parent_id = ti.table_oid
-                WHERE
-                    tr.is_ms_shipped = 0
-                    AND tr.parent_class_desc = 'OBJECT_OR_COLUMN' -- DML Triggers on tables/views
-            )
-            SELECT
-                ti.schema_name,
-                ti.table_name AS object_name,
-                (
-                    SELECT
-                        ti.schema_name AS schema_name,
-                        ti.table_name AS object_name,
-                        ti.object_type_detail AS object_type,
-                        ti.table_owner AS owner,
-                        ti.table_comment AS comment,
-                        JSON_QUERY(ISNULL((
-                            SELECT
-                                ci.column_name,
-                                ci.data_type,
-                                ci.column_ordinal_position,
-                                ci.is_not_nullable,
-                                ci.column_default,
-                                ci.column_comment
-                            FROM columns_info ci
-                            WHERE ci.table_oid = ti.table_oid
-                            ORDER BY ci.column_ordinal_position
-                            FOR JSON PATH
-                        ), '[]')) AS columns,
-                        JSON_QUERY(ISNULL((
-                            SELECT
-                                cons.constraint_name,
-                                cons.constraint_type,
-                                cons.constraint_definition,
-                                JSON_QUERY(
-                                    CASE
-                                        WHEN cons.constraint_columns IS NOT NULL AND LTRIM(RTRIM(cons.constraint_columns)) <> ''
-                                        THEN '[' + (SELECT STRING_AGG('"' + LTRIM(RTRIM(value)) + '"', ',') FROM STRING_SPLIT(cons.constraint_columns, ',')) + ']'
-                                        ELSE '[]'
-                                    END
-                                ) AS constraint_columns,
-                                cons.foreign_key_referenced_table,
-                                JSON_QUERY(
-                                    CASE
-                                        WHEN cons.foreign_key_referenced_columns IS NOT NULL AND LTRIM(RTRIM(cons.foreign_key_referenced_columns)) <> ''
-                                        THEN '[' + (SELECT STRING_AGG('"' + LTRIM(RTRIM(value)) + '"', ',') FROM STRING_SPLIT(cons.foreign_key_referenced_columns, ',')) + ']'
-                                        ELSE '[]'
-                                    END
-                                ) AS foreign_key_referenced_columns
-                            FROM constraints_info cons
-                            WHERE cons.table_oid = ti.table_oid
-                            FOR JSON PATH
-                        ), '[]')) AS constraints,
-                        JSON_QUERY(ISNULL((
-                            SELECT
-                                ii.index_name,
-                                ii.index_definition_details AS index_definition,
-                                ii.is_unique,
-                                ii.is_primary,
-                                ii.index_method,
-                                JSON_QUERY(
-                                    CASE
-                                        WHEN ii.index_columns IS NOT NULL AND LTRIM(RTRIM(ii.index_columns)) <> ''
-                                        THEN '[' + (SELECT STRING_AGG('"' + LTRIM(RTRIM(value)) + '"', ',') FROM STRING_SPLIT(ii.index_columns, ',')) + ']'
-                                        ELSE '[]'
-                                    END
-                                ) AS index_columns
-                            FROM indexes_info ii
-                            WHERE ii.table_oid = ti.table_oid
-                            FOR JSON PATH
-                        ), '[]')) AS indexes,
-                        JSON_QUERY(ISNULL((
-                            SELECT
-                                tri.trigger_name,
-                                tri.trigger_definition,
-                                tri.trigger_enabled_state
-                            FROM triggers_info tri
-                            WHERE tri.table_oid = ti.table_oid
-                            FOR JSON PATH
-                        ), '[]')) AS triggers
-                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER -- Creates a single JSON object for this table's details
-                ) AS object_details
-            FROM
-                table_info ti
-            ORDER BY
-                ti.schema_name, ti.table_name;
-        parameters:
-            - name: table_names
-              type: string
-              description: "Optional: A comma-separated list of table names. If empty, details for all tables in user-accessible schemas will be listed."
-
-toolsets:
-    cloud-sql-mssql-database-tools:
-        - execute_sql
-        - list_tables
+- create_instance
+- get_instance
+- list_instances
+- create_database
+- list_databases
+- create_user
+- wait_for_operation
+---
+kind: group
+name: data
+description: Use these skills when you need to explore the database schema and execute SQL queries to interact with your data.
+tools:
+- execute_sql
+- list_tables
+---
+kind: group
+name: monitor
+description: Use these skills when you need to troubleshoot slow queries and analyze system-level PromQL metrics.
+tools:
+- get_system_metrics
+---
+kind: group
+name: lifecycle
+description: Use these skills when you need to manage the lifecycle and durability of your data, including creating backups, restoring from existing backups, and cloning instances for testing or migration.
+tools:
+- create_backup
+- restore_backup
+- clone_instance
+- list_instances
+- get_instance
+- wait_for_operation

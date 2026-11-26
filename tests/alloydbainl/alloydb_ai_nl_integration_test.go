@@ -20,65 +20,23 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/googleapis/genai-toolbox/internal/server/mcp/jsonrpc"
-	"github.com/googleapis/genai-toolbox/internal/testutils"
-	"github.com/googleapis/genai-toolbox/tests"
+	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/tests"
 )
-
-var (
-	AlloyDBAINLSourceKind = "alloydb-postgres"
-	AlloyDBAINLToolKind   = "alloydb-ai-nl"
-	AlloyDBAINLProject    = os.Getenv("ALLOYDB_AI_NL_PROJECT")
-	AlloyDBAINLRegion     = os.Getenv("ALLOYDB_AI_NL_REGION")
-	AlloyDBAINLCluster    = os.Getenv("ALLOYDB_AI_NL_CLUSTER")
-	AlloyDBAINLInstance   = os.Getenv("ALLOYDB_AI_NL_INSTANCE")
-	AlloyDBAINLDatabase   = os.Getenv("ALLOYDB_AI_NL_DATABASE")
-	AlloyDBAINLUser       = os.Getenv("ALLOYDB_AI_NL_USER")
-	AlloyDBAINLPass       = os.Getenv("ALLOYDB_AI_NL_PASS")
-)
-
-func getAlloyDBAINLVars(t *testing.T) map[string]any {
-	switch "" {
-	case AlloyDBAINLProject:
-		t.Fatal("'ALLOYDB_AI_NL_PROJECT' not set")
-	case AlloyDBAINLRegion:
-		t.Fatal("'ALLOYDB_AI_NL_REGION' not set")
-	case AlloyDBAINLCluster:
-		t.Fatal("'ALLOYDB_AI_NL_CLUSTER' not set")
-	case AlloyDBAINLInstance:
-		t.Fatal("'ALLOYDB_AI_NL_INSTANCE' not set")
-	case AlloyDBAINLDatabase:
-		t.Fatal("'ALLOYDB_AI_NL_DATABASE' not set")
-	case AlloyDBAINLUser:
-		t.Fatal("'ALLOYDB_AI_NL_USER' not set")
-	case AlloyDBAINLPass:
-		t.Fatal("'ALLOYDB_AI_NL_PASS' not set")
-	}
-	return map[string]any{
-		"kind":     AlloyDBAINLSourceKind,
-		"project":  AlloyDBAINLProject,
-		"cluster":  AlloyDBAINLCluster,
-		"instance": AlloyDBAINLInstance,
-		"region":   AlloyDBAINLRegion,
-		"database": AlloyDBAINLDatabase,
-		"user":     AlloyDBAINLUser,
-		"password": AlloyDBAINLPass,
-	}
-}
 
 func TestAlloyDBAINLToolEndpoints(t *testing.T) {
 	sourceConfig := getAlloyDBAINLVars(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	var args []string
+	args := []string{"--enable-api"}
 
 	// Write config into a file and pass it to command
 	toolsFile := getAINLToolsConfig(sourceConfig)
@@ -117,11 +75,11 @@ func runAINLToolGetTest(t *testing.T) {
 					"description": "Simple tool to test end to end functionality.",
 					"parameters": []any{
 						map[string]any{
-							"name":        "question",
-							"type":        "string",
-							"required":    true,
-							"description": "The natural language question to ask.",
-							"authSources": []any{},
+							"name":         "question",
+							"type":         "string",
+							"required":     true,
+							"description":  "The natural language question to ask.",
+							"authServices": []any{},
 						},
 					},
 					"authRequired": []any{},
@@ -159,7 +117,7 @@ func runAINLToolGetTest(t *testing.T) {
 
 func runAINLToolInvokeTest(t *testing.T) {
 	// Get ID token
-	idToken, err := tests.GetGoogleIdToken(tests.ClientId)
+	idToken, err := tests.GetGoogleIdToken(t)
 	if err != nil {
 		t.Fatalf("error getting Google ID token: %s", err)
 	}
@@ -171,15 +129,17 @@ func runAINLToolInvokeTest(t *testing.T) {
 		requestHeader map[string]string
 		requestBody   io.Reader
 		want          string
+		wantRe        string
 		isErr         bool
 	}{
 		{
 			name:          "invoke my-simple-tool",
 			api:           "http://127.0.0.1:5000/api/tool/my-simple-tool/invoke",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"question": "return 1"}`)),
-			want:          "[{\"execute_nl_query\":{\"?column?\":1}}]",
-			isErr:         false,
+			requestBody:   bytes.NewBuffer([]byte(`{"question": "SELECT the integer 1 and explicitly alias the output column as 'number_one'"}`)),
+			// The model picks the column alias, so match any single column set to 1.
+			wantRe: `^\[\{"execute_nl_query":\{"[^"]+":1\}\}\]$`,
+			isErr:  false,
 		},
 		{
 			name:          "Invoke my-tool without parameters",
@@ -200,36 +160,36 @@ func runAINLToolInvokeTest(t *testing.T) {
 			name:          "Invoke my-auth-tool with invalid auth token",
 			api:           "http://127.0.0.1:5000/api/tool/my-auth-tool/invoke",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
-			requestBody:   bytes.NewBuffer([]byte(`{"question": "return 1"}`)),
+			requestBody:   bytes.NewBuffer([]byte(`{"question": "SELECT the integer 1 and explicitly alias the output column as 'number_one'"}`)),
 			isErr:         true,
 		},
 		{
 			name:          "Invoke my-auth-tool without auth token",
 			api:           "http://127.0.0.1:5000/api/tool/my-auth-tool/invoke",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"question": "return 1"}`)),
+			requestBody:   bytes.NewBuffer([]byte(`{"question": "SELECT the integer 1 and explicitly alias the output column as 'number_one'"}`)),
 			isErr:         true,
 		},
 		{
 			name:          "Invoke my-auth-required-tool with auth token",
 			api:           "http://127.0.0.1:5000/api/tool/my-auth-required-tool/invoke",
 			requestHeader: map[string]string{"my-google-auth_token": idToken},
-			requestBody:   bytes.NewBuffer([]byte(`{"question": "return 1"}`)),
+			requestBody:   bytes.NewBuffer([]byte(`{"question": "SELECT the integer 1 and explicitly alias the output column as 'number_one'"}`)),
 			isErr:         false,
-			want:          "[{\"execute_nl_query\":{\"?column?\":1}}]",
+			wantRe:        `^\[\{"execute_nl_query":\{"[^"]+":1\}\}\]$`,
 		},
 		{
 			name:          "Invoke my-auth-required-tool with invalid auth token",
 			api:           "http://127.0.0.1:5000/api/tool/my-auth-required-tool/invoke",
 			requestHeader: map[string]string{"my-google-auth_token": "INVALID_TOKEN"},
-			requestBody:   bytes.NewBuffer([]byte(`{"question": "return 1"}`)),
+			requestBody:   bytes.NewBuffer([]byte(`{"question": "SELECT the integer 1 and explicitly alias the output column as 'number_one'"}`)),
 			isErr:         true,
 		},
 		{
 			name:          "Invoke my-auth-required-tool without auth token",
 			api:           "http://127.0.0.1:5000/api/tool/my-auth-tool/invoke",
 			requestHeader: map[string]string{},
-			requestBody:   bytes.NewBuffer([]byte(`{"question": "return 1"}`)),
+			requestBody:   bytes.NewBuffer([]byte(`{"question": "SELECT the integer 1 and explicitly alias the output column as 'number_one'"}`)),
 			isErr:         true,
 		},
 	}
@@ -269,65 +229,16 @@ func runAINLToolInvokeTest(t *testing.T) {
 				t.Fatalf("unable to find result in response body")
 			}
 
-			if got != tc.want {
+			if tc.wantRe != "" {
+				if !regexp.MustCompile(tc.wantRe).MatchString(got) {
+					t.Fatalf("unexpected value: got %q, want match for %q", got, tc.wantRe)
+				}
+			} else if got != tc.want {
 				t.Fatalf("unexpected value: got %q, want %q", got, tc.want)
 			}
 		})
 	}
 
-}
-
-func getAINLToolsConfig(sourceConfig map[string]any) map[string]any {
-	// Write config into a file and pass it to command
-	toolsFile := map[string]any{
-		"sources": map[string]any{
-			"my-instance": sourceConfig,
-		},
-		"authServices": map[string]any{
-			"my-google-auth": map[string]any{
-				"kind":     "google",
-				"clientId": tests.ClientId,
-			},
-		},
-		"tools": map[string]any{
-			"my-simple-tool": map[string]any{
-				"kind":        AlloyDBAINLToolKind,
-				"source":      "my-instance",
-				"description": "Simple tool to test end to end functionality.",
-				"nlConfig":    "my_nl_config",
-			},
-			"my-auth-tool": map[string]any{
-				"kind":        AlloyDBAINLToolKind,
-				"source":      "my-instance",
-				"description": "Tool to test authenticated parameters.",
-				"nlConfig":    "my_nl_config",
-				"nlConfigParameters": []map[string]any{
-					{
-						"name":        "email",
-						"type":        "string",
-						"description": "user email",
-						"authServices": []map[string]string{
-							{
-								"name":  "my-google-auth",
-								"field": "email",
-							},
-						},
-					},
-				},
-			},
-			"my-auth-required-tool": map[string]any{
-				"kind":        AlloyDBAINLToolKind,
-				"source":      "my-instance",
-				"description": "Tool to test auth required invocation.",
-				"nlConfig":    "my_nl_config",
-				"authRequired": []string{
-					"my-google-auth",
-				},
-			},
-		},
-	}
-
-	return toolsFile
 }
 
 func runAINLMCPToolCallMethod(t *testing.T) {
@@ -344,6 +255,7 @@ func runAINLMCPToolCallMethod(t *testing.T) {
 		requestBody   jsonrpc.JSONRPCRequest
 		requestHeader map[string]string
 		want          string
+		wantRe        string
 	}{
 		{
 			name:          "MCP Invoke my-simple-tool",
@@ -358,11 +270,12 @@ func runAINLMCPToolCallMethod(t *testing.T) {
 				Params: map[string]any{
 					"name": "my-simple-tool",
 					"arguments": map[string]any{
-						"question": "return 1",
+						"question": "SELECT the integer 1 and explicitly alias the output column as 'number_one'",
 					},
 				},
 			},
-			want: `{"jsonrpc":"2.0","id":"my-simple-tool","result":{"content":[{"type":"text","text":"{\"execute_nl_query\":{\"?column?\":1}}"}]}}`,
+			// The model picks the column alias, so match any single column set to 1.
+			wantRe: `text:\{execute_nl_query:\{[^:{},]+:1\}\}`,
 		},
 		{
 			name:          "MCP Invoke invalid tool",
@@ -396,7 +309,7 @@ func runAINLMCPToolCallMethod(t *testing.T) {
 					"arguments": map[string]any{},
 				},
 			},
-			want: `{"jsonrpc":"2.0","id":"invoke-without-parameter","error":{"code":-32602,"message":"provided parameters were invalid: parameter question is required"}}`,
+			want: `{"jsonrpc":"2.0","id":"invoke-without-parameter","result":{"content":[{"type":"text","text":"provided parameters were invalid: parameter question is required"}],"isError":true}}`,
 		},
 	}
 	for _, tc := range invokeTcs {
@@ -431,7 +344,11 @@ func runAINLMCPToolCallMethod(t *testing.T) {
 			got = strings.ReplaceAll(got, "\"", "")
 			want = strings.ReplaceAll(want, "\"", "")
 
-			if !strings.Contains(got, want) {
+			if tc.wantRe != "" {
+				if !regexp.MustCompile(tc.wantRe).MatchString(got) {
+					t.Fatalf("Expected pattern not found:\ngot:  %q\nwant: %q (to match got)", got, tc.wantRe)
+				}
+			} else if !strings.Contains(got, want) {
 				t.Fatalf("Expected substring not found:\ngot:  %q\nwant: %q (to be contained within got)", got, want)
 			}
 		})

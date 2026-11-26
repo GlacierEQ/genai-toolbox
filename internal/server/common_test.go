@@ -24,117 +24,27 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/googleapis/genai-toolbox/internal/log"
-	"github.com/googleapis/genai-toolbox/internal/telemetry"
-	"github.com/googleapis/genai-toolbox/internal/tools"
+	"github.com/googleapis/mcp-toolbox/internal/group"
+	"github.com/googleapis/mcp-toolbox/internal/log"
+	"github.com/googleapis/mcp-toolbox/internal/prompts"
+	"github.com/googleapis/mcp-toolbox/internal/resources"
+	"github.com/googleapis/mcp-toolbox/internal/server/mcp"
+	"github.com/googleapis/mcp-toolbox/internal/server/primitives"
+	"github.com/googleapis/mcp-toolbox/internal/telemetry"
+	"github.com/googleapis/mcp-toolbox/internal/tools"
+
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
 )
 
-// fakeVersionString is used as a temporary version string in tests
-const fakeVersionString = "0.0.0"
+var (
+	_ tools.Tool                 = testutils.MockTool{}
+	_ prompts.Prompt             = testutils.MockPrompt{}
+	_ resources.Resource         = testutils.MockResource{}
+	_ resources.ResourceTemplate = testutils.MockResourceTemplate{}
+)
 
-var _ tools.Tool = &MockTool{}
-
-// MockTool is used to mock tools in tests
-type MockTool struct {
-	Name        string
-	Description string
-	Params      []tools.Parameter
-	manifest    tools.Manifest
-}
-
-func (t MockTool) Invoke(context.Context, tools.ParamValues) ([]any, error) {
-	mock := []any{t.Name}
-	return mock, nil
-}
-
-// claims is a map of user info decoded from an auth token
-func (t MockTool) ParseParams(data map[string]any, claimsMap map[string]map[string]any) (tools.ParamValues, error) {
-	return tools.ParseParams(t.Params, data, claimsMap)
-}
-
-func (t MockTool) Manifest() tools.Manifest {
-	pMs := make([]tools.ParameterManifest, 0, len(t.Params))
-	for _, p := range t.Params {
-		pMs = append(pMs, p.Manifest())
-	}
-	return tools.Manifest{Description: t.Description, Parameters: pMs}
-}
-func (t MockTool) Authorized(verifiedAuthServices []string) bool {
-	return true
-}
-
-func (t MockTool) McpManifest() tools.McpManifest {
-	properties := make(map[string]tools.ParameterMcpManifest)
-	required := make([]string, 0)
-
-	for _, p := range t.Params {
-		name := p.GetName()
-		properties[name] = p.McpManifest()
-		required = append(required, name)
-	}
-
-	toolsSchema := tools.McpToolsSchema{
-		Type:       "object",
-		Properties: properties,
-		Required:   required,
-	}
-
-	return tools.McpManifest{
-		Name:        t.Name,
-		Description: t.Description,
-		InputSchema: toolsSchema,
-	}
-}
-
-var tool1 = MockTool{
-	Name:   "no_params",
-	Params: []tools.Parameter{},
-}
-
-var tool2 = MockTool{
-	Name: "some_params",
-	Params: tools.Parameters{
-		tools.NewIntParameter("param1", "This is the first parameter."),
-		tools.NewIntParameter("param2", "This is the second parameter."),
-	},
-}
-
-var tool3 = MockTool{
-	Name:        "array_param",
-	Description: "some description",
-	Params: tools.Parameters{
-		tools.NewArrayParameter("my_array", "this param is an array of strings", tools.NewStringParameter("my_string", "string item")),
-	},
-}
-
-// setUpResources setups resources to test against
-func setUpResources(t *testing.T, mockTools []MockTool) (map[string]tools.Tool, map[string]tools.Toolset) {
-	toolsMap := make(map[string]tools.Tool)
-	var allTools []string
-	for _, tool := range mockTools {
-		tool.manifest = tool.Manifest()
-		toolsMap[tool.Name] = tool
-		allTools = append(allTools, tool.Name)
-	}
-
-	toolsets := make(map[string]tools.Toolset)
-	for name, l := range map[string][]string{
-		"":           allTools,
-		"tool1_only": {allTools[0]},
-		"tool2_only": {allTools[1]},
-	} {
-		tc := tools.ToolsetConfig{Name: name, ToolNames: l}
-		m, err := tc.Initialize(fakeVersionString, toolsMap)
-		if err != nil {
-			t.Fatalf("unable to initialize toolset %q: %s", name, err)
-		}
-		toolsets[name] = m
-	}
-	return toolsMap, toolsets
-}
-
-// setUpServer create a new server with tools and toolsets that are given
-func setUpServer(t *testing.T, router string, tools map[string]tools.Tool, toolsets map[string]tools.Toolset) (chi.Router, func()) {
+// setUpServer create a new server with tools, prompts, resources, resourceTemplates and groups.
+func setUpServer(t *testing.T, router string, tools map[string]tools.Tool, prompts map[string]prompts.Prompt, resourcesMap map[string]resources.Resource, resourceTemplatesMap map[string]resources.ResourceTemplate, groups map[string]group.Group, opts ...func(*Server)) (chi.Router, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	testLogger, err := log.NewStdLogger(os.Stdout, os.Stderr, "info")
@@ -142,26 +52,34 @@ func setUpServer(t *testing.T, router string, tools map[string]tools.Tool, tools
 		t.Fatalf("unable to initialize logger: %s", err)
 	}
 
-	otelShutdown, err := telemetry.SetupOTel(ctx, fakeVersionString, "", false, "toolbox")
+	otelShutdown, err := telemetry.SetupOTel(ctx, testutils.MockVersionString, "", false, "", "toolbox")
 	if err != nil {
 		t.Fatalf("unable to setup otel: %s", err)
 	}
 
-	instrumentation, err := telemetry.CreateTelemetryInstrumentation(fakeVersionString)
+	instrumentation, err := telemetry.CreateTelemetryInstrumentation(testutils.MockVersionString)
 	if err != nil {
 		t.Fatalf("unable to create custom metrics: %s", err)
 	}
 
 	sseManager := newSseManager(ctx)
 
-	resourceManager := NewResourceManager(nil, nil, tools, toolsets)
+	primitiveManager := primitives.NewPrimitiveManager(nil, nil, nil, tools, prompts, resourcesMap, resourceTemplatesMap, groups)
+
+	mcp.InitializeProtocols(mcp.ProtocolOptions{})
 
 	server := Server{
-		version:         fakeVersionString,
+		version:         testutils.MockVersionString,
 		logger:          testLogger,
 		instrumentation: instrumentation,
 		sseManager:      sseManager,
-		ResourceMgr:     resourceManager,
+		PrimitiveMgr:    primitiveManager,
+	}
+	for _, opt := range opts {
+		opt(&server)
+	}
+	if server.httpMaxRequestBytes == 0 {
+		server.httpMaxRequestBytes = DefaultHTTPMaxRequestBytes
 	}
 
 	var r chi.Router
@@ -225,4 +143,16 @@ func runRequest(ts *httptest.Server, method, path string, body io.Reader, header
 	defer resp.Body.Close()
 
 	return resp, respBody, nil
+}
+
+func withHTTPMaxRequestBytes(limit int64) func(*Server) {
+	return func(s *Server) {
+		s.httpMaxRequestBytes = limit
+	}
+}
+
+func withEnableDraftSpecs() func(*Server) {
+	return func(s *Server) {
+		s.enableDraftSpecs = true
+	}
 }

@@ -26,23 +26,18 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 
-	"github.com/googleapis/genai-toolbox/internal/auth/google"
-	"github.com/googleapis/genai-toolbox/internal/log"
-	"github.com/googleapis/genai-toolbox/internal/prebuiltconfigs"
-	"github.com/googleapis/genai-toolbox/internal/server"
-	cloudsqlpgsrc "github.com/googleapis/genai-toolbox/internal/sources/cloudsqlpg"
-	httpsrc "github.com/googleapis/genai-toolbox/internal/sources/http"
-	"github.com/googleapis/genai-toolbox/internal/telemetry"
-	"github.com/googleapis/genai-toolbox/internal/testutils"
-	"github.com/googleapis/genai-toolbox/internal/tools"
-	"github.com/googleapis/genai-toolbox/internal/tools/http"
-	"github.com/googleapis/genai-toolbox/internal/tools/postgres/postgressql"
-	"github.com/googleapis/genai-toolbox/internal/util"
+	"github.com/googleapis/mcp-toolbox/cmd/internal"
+	"github.com/googleapis/mcp-toolbox/internal/log"
+	"github.com/googleapis/mcp-toolbox/internal/server"
+	"github.com/googleapis/mcp-toolbox/internal/telemetry"
+	"github.com/googleapis/mcp-toolbox/internal/testutils"
+	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/spf13/cobra"
 )
 
@@ -60,18 +55,57 @@ func withDefaults(c server.ServerConfig) server.ServerConfig {
 	if c.TelemetryServiceName == "" {
 		c.TelemetryServiceName = "toolbox"
 	}
+	if c.AllowedOrigins == nil {
+		c.AllowedOrigins = []string{"*"}
+	}
+	if c.AllowedHosts == nil {
+		c.AllowedHosts = []string{"*"}
+	}
+	if c.UserAgentMetadata == nil {
+		c.UserAgentMetadata = []string{}
+	}
+	if c.DisableExt == nil {
+		c.DisableExt = []string{}
+	}
+	if c.HttpMaxRequestBytes == 0 {
+		c.HttpMaxRequestBytes = server.DefaultHTTPMaxRequestBytes
+	}
 	return c
 }
 
-func invokeCommand(args []string) (*Command, string, error) {
-	c := NewCommand()
+type threadSafeBuffer struct {
+	b bytes.Buffer
+	m sync.Mutex
+}
+
+func (b *threadSafeBuffer) Read(p []byte) (n int, err error) {
+	b.m.Lock()
+	defer b.m.Unlock()
+	return b.b.Read(p)
+}
+
+func (b *threadSafeBuffer) Write(p []byte) (n int, err error) {
+	b.m.Lock()
+	defer b.m.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *threadSafeBuffer) String() string {
+	b.m.Lock()
+	defer b.m.Unlock()
+	return b.b.String()
+}
+
+func invokeCommand(args []string) (*cobra.Command, *internal.ToolboxOptions, string, error) {
+	buf := new(threadSafeBuffer)
+	opts := internal.NewToolboxOptions(internal.WithIOStreams(buf, buf))
+	c := NewCommand(opts)
 
 	// Keep the test output quiet
 	c.SilenceUsage = true
 	c.SilenceErrors = true
 
 	// Capture output
-	buf := new(bytes.Buffer)
 	c.SetOut(buf)
 	c.SetErr(buf)
 	c.SetArgs(args)
@@ -83,7 +117,23 @@ func invokeCommand(args []string) (*Command, string, error) {
 
 	err := c.Execute()
 
-	return c, buf.String(), err
+	return c, opts, buf.String(), err
+}
+
+// invokeCommandWithContext executes the command with a context and returns the captured output.
+func invokeCommandWithContext(ctx context.Context, args []string) (*cobra.Command, *internal.ToolboxOptions, string, error) {
+	buf := new(threadSafeBuffer)
+	opts := internal.NewToolboxOptions(internal.WithIOStreams(buf, buf))
+	c := NewCommand(opts)
+
+	// Capture output using a buffer
+	c.SetArgs(args)
+	c.SilenceUsage = true
+	c.SilenceErrors = true
+	c.SetContext(ctx)
+
+	err := c.Execute()
+	return c, opts, buf.String(), err
 }
 
 func TestVersion(t *testing.T) {
@@ -93,7 +143,7 @@ func TestVersion(t *testing.T) {
 	}
 	want := strings.TrimSpace(string(data))
 
-	_, got, err := invokeCommand([]string{"--version"})
+	_, _, got, err := invokeCommand([]string{"--version"})
 	if err != nil {
 		t.Fatalf("error invoking command: %s", err)
 	}
@@ -191,22 +241,92 @@ func TestServerConfigFlags(t *testing.T) {
 				DisableReload: true,
 			}),
 		},
+		{
+			desc: "allowed origin",
+			args: []string{"--allowed-origins", "http://foo.com,http://bar.com"},
+			want: withDefaults(server.ServerConfig{
+				AllowedOrigins: []string{"http://foo.com", "http://bar.com"},
+			}),
+		},
+		{
+			desc: "allowed hosts",
+			args: []string{"--allowed-hosts", "http://foo.com,http://bar.com"},
+			want: withDefaults(server.ServerConfig{
+				AllowedHosts: []string{"http://foo.com", "http://bar.com"},
+			}),
+		},
+		{
+			desc: "http max request bytes",
+			args: []string{"--http-max-request-bytes", "2097152"},
+			want: withDefaults(server.ServerConfig{
+				HttpMaxRequestBytes: 2097152,
+			}),
+		},
+		{
+			desc: "user agent metadata",
+			args: []string{"--user-agent-metadata", "foo,bar"},
+			want: withDefaults(server.ServerConfig{
+				UserAgentMetadata: []string{"foo", "bar"},
+			}),
+		},
+		{
+			desc: "cert file",
+			args: []string{"--tls-cert", "cert.pem"},
+			want: withDefaults(server.ServerConfig{
+				CertFile: "cert.pem",
+			}),
+		},
+		{
+			desc: "key file",
+			args: []string{"--tls-key", "key.pem"},
+			want: withDefaults(server.ServerConfig{
+				KeyFile: "key.pem",
+			}),
+		},
+		{
+			desc: "disable ext",
+			args: []string{"--disable-ext", "io.modelcontextprotocol/tasks"},
+			want: withDefaults(server.ServerConfig{
+				DisableExt: []string{"io.modelcontextprotocol/tasks"},
+			}),
+		},
+		{
+			desc: "disable extension check",
+			args: []string{"--disable-extension-check"},
+			want: withDefaults(server.ServerConfig{
+				DisableExtensionCheck: true,
+			}),
+		},
+		{
+			desc: "disable version check",
+			args: []string{"--disable-version-check"},
+			want: withDefaults(server.ServerConfig{
+				DisableVersionCheck: true,
+			}),
+		},
+		{
+			desc: "openai apps challenge file",
+			args: []string{"--openai-apps-challenge-file", "openai-token.txt"},
+			want: withDefaults(server.ServerConfig{
+				OpenAIAppsChallengeFile: "openai-token.txt",
+			}),
+		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
-			c, _, err := invokeCommand(tc.args)
+			_, opts, _, err := invokeCommand(tc.args)
 			if err != nil {
 				t.Fatalf("unexpected error invoking command: %s", err)
 			}
 
-			if !cmp.Equal(c.cfg, tc.want) {
-				t.Fatalf("got %v, want %v", c.cfg, tc.want)
+			if !cmp.Equal(opts.Cfg, tc.want) {
+				t.Fatalf("got %v, want %v", opts.Cfg, tc.want)
 			}
 		})
 	}
 }
 
-func TestToolFileFlag(t *testing.T) {
+func TestConfigFlag(t *testing.T) {
 	tcs := []struct {
 		desc string
 		args []string
@@ -219,34 +339,34 @@ func TestToolFileFlag(t *testing.T) {
 		},
 		{
 			desc: "foo file",
-			args: []string{"--tools-file", "foo.yaml"},
+			args: []string{"--config", "foo.yaml"},
 			want: "foo.yaml",
 		},
 		{
 			desc: "address long",
-			args: []string{"--tools-file", "bar.yaml"},
+			args: []string{"--config", "bar.yaml"},
 			want: "bar.yaml",
 		},
 		{
 			desc: "deprecated flag",
-			args: []string{"--tools_file", "foo.yaml"},
+			args: []string{"--tools-file", "foo.yaml"},
 			want: "foo.yaml",
 		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
-			c, _, err := invokeCommand(tc.args)
+			_, opts, _, err := invokeCommand(tc.args)
 			if err != nil {
 				t.Fatalf("unexpected error invoking command: %s", err)
 			}
-			if c.tools_file != tc.want {
-				t.Fatalf("got %v, want %v", c.cfg, tc.want)
+			if opts.Config != tc.want {
+				t.Fatalf("got %v, want %v", opts.Cfg, tc.want)
 			}
 		})
 	}
 }
 
-func TestToolsFilesFlag(t *testing.T) {
+func TestConfigsFlag(t *testing.T) {
 	tcs := []struct {
 		desc string
 		args []string
@@ -259,29 +379,34 @@ func TestToolsFilesFlag(t *testing.T) {
 		},
 		{
 			desc: "single file",
-			args: []string{"--tools-files", "foo.yaml"},
+			args: []string{"--configs", "foo.yaml"},
 			want: []string{"foo.yaml"},
 		},
 		{
 			desc: "multiple files",
+			args: []string{"--configs", "foo.yaml,bar.yaml"},
+			want: []string{"foo.yaml", "bar.yaml"},
+		},
+		{
+			desc: "deprecated flag",
 			args: []string{"--tools-files", "foo.yaml,bar.yaml"},
 			want: []string{"foo.yaml", "bar.yaml"},
 		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
-			c, _, err := invokeCommand(tc.args)
+			_, opts, _, err := invokeCommand(tc.args)
 			if err != nil {
 				t.Fatalf("unexpected error invoking command: %s", err)
 			}
-			if diff := cmp.Diff(c.tools_files, tc.want); diff != "" {
-				t.Fatalf("got %v, want %v", c.tools_files, tc.want)
+			if diff := cmp.Diff(opts.Configs, tc.want); diff != "" {
+				t.Fatalf("got %v, want %v", opts.Configs, tc.want)
 			}
 		})
 	}
 }
 
-func TestToolsFolderFlag(t *testing.T) {
+func TestConfigFolderFlag(t *testing.T) {
 	tcs := []struct {
 		desc string
 		args []string
@@ -294,18 +419,23 @@ func TestToolsFolderFlag(t *testing.T) {
 		},
 		{
 			desc: "folder set",
+			args: []string{"--config-folder", "test-folder"},
+			want: "test-folder",
+		},
+		{
+			desc: "deprecated flag",
 			args: []string{"--tools-folder", "test-folder"},
 			want: "test-folder",
 		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
-			c, _, err := invokeCommand(tc.args)
+			_, opts, _, err := invokeCommand(tc.args)
 			if err != nil {
 				t.Fatalf("unexpected error invoking command: %s", err)
 			}
-			if c.tools_folder != tc.want {
-				t.Fatalf("got %v, want %v", c.tools_folder, tc.want)
+			if opts.ConfigFolder != tc.want {
+				t.Fatalf("got %v, want %v", opts.ConfigFolder, tc.want)
 			}
 		})
 	}
@@ -315,27 +445,57 @@ func TestPrebuiltFlag(t *testing.T) {
 	tcs := []struct {
 		desc string
 		args []string
-		want string
+		want []string
 	}{
 		{
 			desc: "default value",
 			args: []string{},
-			want: "",
+			want: []string{},
 		},
 		{
-			desc: "custom pre built flag",
-			args: []string{"--tools-file", "alloydb"},
-			want: "alloydb",
+			desc: "single prebuilt flag",
+			args: []string{"--prebuilt", "alloydb"},
+			want: []string{"alloydb"},
+		},
+		{
+			desc: "multiple prebuilt flags",
+			args: []string{"--prebuilt", "alloydb", "--prebuilt", "bigquery"},
+			want: []string{"alloydb", "bigquery"},
+		},
+		{
+			desc: "comma separated prebuilt flags",
+			args: []string{"--prebuilt", "alloydb,bigquery"},
+			want: []string{"alloydb", "bigquery"},
+		},
+		{
+			desc: "prebuilt toolset flag",
+			args: []string{"--prebuilt", "alloydb-postgres/monitor"},
+			want: []string{"alloydb-postgres/monitor"},
+		},
+		{
+			desc: "bigtable prebuilt flag",
+			args: []string{"--prebuilt", "bigtable"},
+			want: []string{"bigtable"},
+		},
+		{
+			desc: "bigtable prebuilt toolset flag",
+			args: []string{"--prebuilt", "bigtable/data"},
+			want: []string{"bigtable/data"},
+		},
+		{
+			desc: "multiple bigtable prebuilt toolset flags",
+			args: []string{"--prebuilt", "bigtable/admin,bigtable/views"},
+			want: []string{"bigtable/admin", "bigtable/views"},
 		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
-			c, _, err := invokeCommand(tc.args)
+			_, opts, _, err := invokeCommand(tc.args)
 			if err != nil {
 				t.Fatalf("unexpected error invoking command: %s", err)
 			}
-			if c.tools_file != tc.want {
-				t.Fatalf("got %v, want %v", c.cfg, tc.want)
+			if diff := cmp.Diff(opts.PrebuiltConfigs, tc.want); diff != "" {
+				t.Fatalf("got %v, want %v, diff %s", opts.PrebuiltConfigs, tc.want, diff)
 			}
 		})
 	}
@@ -357,7 +517,7 @@ func TestFailServerConfigFlags(t *testing.T) {
 	}
 	for _, tc := range tcs {
 		t.Run(tc.desc, func(t *testing.T) {
-			_, _, err := invokeCommand(tc.args)
+			_, _, _, err := invokeCommand(tc.args)
 			if err == nil {
 				t.Fatalf("expected an error, but got nil")
 			}
@@ -366,11 +526,11 @@ func TestFailServerConfigFlags(t *testing.T) {
 }
 
 func TestDefaultLoggingFormat(t *testing.T) {
-	c, _, err := invokeCommand([]string{})
+	_, opts, _, err := invokeCommand([]string{})
 	if err != nil {
 		t.Fatalf("unexpected error invoking command: %s", err)
 	}
-	got := c.cfg.LoggingFormat.String()
+	got := opts.Cfg.LoggingFormat.String()
 	want := "standard"
 	if got != want {
 		t.Fatalf("unexpected default logging format flag: got %v, want %v", got, want)
@@ -378,608 +538,15 @@ func TestDefaultLoggingFormat(t *testing.T) {
 }
 
 func TestDefaultLogLevel(t *testing.T) {
-	c, _, err := invokeCommand([]string{})
+	_, opts, _, err := invokeCommand([]string{})
 	if err != nil {
 		t.Fatalf("unexpected error invoking command: %s", err)
 	}
-	got := c.cfg.LogLevel.String()
+	got := opts.Cfg.LogLevel.String()
 	want := "info"
 	if got != want {
 		t.Fatalf("unexpected default log level flag: got %v, want %v", got, want)
 	}
-}
-
-func TestParseToolFile(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	tcs := []struct {
-		description   string
-		in            string
-		wantToolsFile ToolsFile
-	}{
-		{
-			description: "basic example",
-			in: `
-			sources:
-				my-pg-instance:
-					kind: cloud-sql-postgres
-					project: my-project
-					region: my-region
-					instance: my-instance
-					database: my_db
-					user: my_user
-					password: my_pass
-			tools:
-				example_tool:
-					kind: postgres-sql
-					source: my-pg-instance
-					description: some description
-					statement: |
-						SELECT * FROM SQL_STATEMENT;
-					parameters:
-						- name: country
-							type: string
-							description: some description
-			toolsets:
-				example_toolset:
-					- example_tool
-			`,
-			wantToolsFile: ToolsFile{
-				Sources: server.SourceConfigs{
-					"my-pg-instance": cloudsqlpgsrc.Config{
-						Name:     "my-pg-instance",
-						Kind:     cloudsqlpgsrc.SourceKind,
-						Project:  "my-project",
-						Region:   "my-region",
-						Instance: "my-instance",
-						IPType:   "public",
-						Database: "my_db",
-						User:     "my_user",
-						Password: "my_pass",
-					},
-				},
-				Tools: server.ToolConfigs{
-					"example_tool": postgressql.Config{
-						Name:        "example_tool",
-						Kind:        "postgres-sql",
-						Source:      "my-pg-instance",
-						Description: "some description",
-						Statement:   "SELECT * FROM SQL_STATEMENT;\n",
-						Parameters: []tools.Parameter{
-							tools.NewStringParameter("country", "some description"),
-						},
-						AuthRequired: []string{},
-					},
-				},
-				Toolsets: server.ToolsetConfigs{
-					"example_toolset": tools.ToolsetConfig{
-						Name:      "example_toolset",
-						ToolNames: []string{"example_tool"},
-					},
-				},
-			},
-		},
-	}
-	for _, tc := range tcs {
-		t.Run(tc.description, func(t *testing.T) {
-			toolsFile, err := parseToolsFile(ctx, testutils.FormatYaml(tc.in))
-			if err != nil {
-				t.Fatalf("failed to parse input: %v", err)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Sources, toolsFile.Sources); diff != "" {
-				t.Fatalf("incorrect sources parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.AuthServices, toolsFile.AuthServices); diff != "" {
-				t.Fatalf("incorrect authServices parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Tools, toolsFile.Tools); diff != "" {
-				t.Fatalf("incorrect tools parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Toolsets, toolsFile.Toolsets); diff != "" {
-				t.Fatalf("incorrect tools parse: diff %v", diff)
-			}
-		})
-	}
-
-}
-
-func TestParseToolFileWithAuth(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	tcs := []struct {
-		description   string
-		in            string
-		wantToolsFile ToolsFile
-	}{
-		{
-			description: "basic example",
-			in: `
-			sources:
-				my-pg-instance:
-					kind: cloud-sql-postgres
-					project: my-project
-					region: my-region
-					instance: my-instance
-					database: my_db
-					user: my_user
-					password: my_pass
-			authServices:
-				my-google-service:
-					kind: google
-					clientId: my-client-id
-				other-google-service:
-					kind: google
-					clientId: other-client-id
-
-			tools:
-				example_tool:
-					kind: postgres-sql
-					source: my-pg-instance
-					description: some description
-					statement: |
-						SELECT * FROM SQL_STATEMENT;
-					parameters:
-						- name: country
-						  type: string
-						  description: some description
-						- name: id
-						  type: integer
-						  description: user id
-						  authServices:
-							- name: my-google-service
-								field: user_id
-						- name: email
-							type: string
-							description: user email
-							authServices:
-							- name: my-google-service
-							  field: email
-							- name: other-google-service
-							  field: other_email
-
-			toolsets:
-				example_toolset:
-					- example_tool
-			`,
-			wantToolsFile: ToolsFile{
-				Sources: server.SourceConfigs{
-					"my-pg-instance": cloudsqlpgsrc.Config{
-						Name:     "my-pg-instance",
-						Kind:     cloudsqlpgsrc.SourceKind,
-						Project:  "my-project",
-						Region:   "my-region",
-						Instance: "my-instance",
-						IPType:   "public",
-						Database: "my_db",
-						User:     "my_user",
-						Password: "my_pass",
-					},
-				},
-				AuthServices: server.AuthServiceConfigs{
-					"my-google-service": google.Config{
-						Name:     "my-google-service",
-						Kind:     google.AuthServiceKind,
-						ClientID: "my-client-id",
-					},
-					"other-google-service": google.Config{
-						Name:     "other-google-service",
-						Kind:     google.AuthServiceKind,
-						ClientID: "other-client-id",
-					},
-				},
-				Tools: server.ToolConfigs{
-					"example_tool": postgressql.Config{
-						Name:         "example_tool",
-						Kind:         "postgres-sql",
-						Source:       "my-pg-instance",
-						Description:  "some description",
-						Statement:    "SELECT * FROM SQL_STATEMENT;\n",
-						AuthRequired: []string{},
-						Parameters: []tools.Parameter{
-							tools.NewStringParameter("country", "some description"),
-							tools.NewIntParameterWithAuth("id", "user id", []tools.ParamAuthService{{Name: "my-google-service", Field: "user_id"}}),
-							tools.NewStringParameterWithAuth("email", "user email", []tools.ParamAuthService{{Name: "my-google-service", Field: "email"}, {Name: "other-google-service", Field: "other_email"}}),
-						},
-					},
-				},
-				Toolsets: server.ToolsetConfigs{
-					"example_toolset": tools.ToolsetConfig{
-						Name:      "example_toolset",
-						ToolNames: []string{"example_tool"},
-					},
-				},
-			},
-		},
-		{
-			description: "basic example with authSources",
-			in: `
-			sources:
-				my-pg-instance:
-					kind: cloud-sql-postgres
-					project: my-project
-					region: my-region
-					instance: my-instance
-					database: my_db
-					user: my_user
-					password: my_pass
-			authSources:
-				my-google-service:
-					kind: google
-					clientId: my-client-id
-				other-google-service:
-					kind: google
-					clientId: other-client-id
-
-			tools:
-				example_tool:
-					kind: postgres-sql
-					source: my-pg-instance
-					description: some description
-					statement: |
-						SELECT * FROM SQL_STATEMENT;
-					parameters:
-						- name: country
-						  type: string
-						  description: some description
-						- name: id
-						  type: integer
-						  description: user id
-						  authSources:
-							- name: my-google-service
-								field: user_id
-						- name: email
-							type: string
-							description: user email
-							authSources:
-							- name: my-google-service
-							  field: email
-							- name: other-google-service
-							  field: other_email
-
-			toolsets:
-				example_toolset:
-					- example_tool
-			`,
-			wantToolsFile: ToolsFile{
-				Sources: server.SourceConfigs{
-					"my-pg-instance": cloudsqlpgsrc.Config{
-						Name:     "my-pg-instance",
-						Kind:     cloudsqlpgsrc.SourceKind,
-						Project:  "my-project",
-						Region:   "my-region",
-						Instance: "my-instance",
-						IPType:   "public",
-						Database: "my_db",
-						User:     "my_user",
-						Password: "my_pass",
-					},
-				},
-				AuthSources: server.AuthServiceConfigs{
-					"my-google-service": google.Config{
-						Name:     "my-google-service",
-						Kind:     google.AuthServiceKind,
-						ClientID: "my-client-id",
-					},
-					"other-google-service": google.Config{
-						Name:     "other-google-service",
-						Kind:     google.AuthServiceKind,
-						ClientID: "other-client-id",
-					},
-				},
-				Tools: server.ToolConfigs{
-					"example_tool": postgressql.Config{
-						Name:         "example_tool",
-						Kind:         "postgres-sql",
-						Source:       "my-pg-instance",
-						Description:  "some description",
-						Statement:    "SELECT * FROM SQL_STATEMENT;\n",
-						AuthRequired: []string{},
-						Parameters: []tools.Parameter{
-							tools.NewStringParameter("country", "some description"),
-							tools.NewIntParameterWithAuth("id", "user id", []tools.ParamAuthService{{Name: "my-google-service", Field: "user_id"}}),
-							tools.NewStringParameterWithAuth("email", "user email", []tools.ParamAuthService{{Name: "my-google-service", Field: "email"}, {Name: "other-google-service", Field: "other_email"}}),
-						},
-					},
-				},
-				Toolsets: server.ToolsetConfigs{
-					"example_toolset": tools.ToolsetConfig{
-						Name:      "example_toolset",
-						ToolNames: []string{"example_tool"},
-					},
-				},
-			},
-		},
-		{
-			description: "basic example with authRequired",
-			in: `
-			sources:
-				my-pg-instance:
-					kind: cloud-sql-postgres
-					project: my-project
-					region: my-region
-					instance: my-instance
-					database: my_db
-					user: my_user
-					password: my_pass
-			authServices:
-				my-google-service:
-					kind: google
-					clientId: my-client-id
-				other-google-service:
-					kind: google
-					clientId: other-client-id
-
-			tools:
-				example_tool:
-					kind: postgres-sql
-					source: my-pg-instance
-					description: some description
-					statement: |
-						SELECT * FROM SQL_STATEMENT;
-					authRequired:
-						- my-google-service
-					parameters:
-						- name: country
-						  type: string
-						  description: some description
-						- name: id
-						  type: integer
-						  description: user id
-						  authServices:
-							- name: my-google-service
-								field: user_id
-						- name: email
-							type: string
-							description: user email
-							authServices:
-							- name: my-google-service
-							  field: email
-							- name: other-google-service
-							  field: other_email
-
-			toolsets:
-				example_toolset:
-					- example_tool
-			`,
-			wantToolsFile: ToolsFile{
-				Sources: server.SourceConfigs{
-					"my-pg-instance": cloudsqlpgsrc.Config{
-						Name:     "my-pg-instance",
-						Kind:     cloudsqlpgsrc.SourceKind,
-						Project:  "my-project",
-						Region:   "my-region",
-						Instance: "my-instance",
-						IPType:   "public",
-						Database: "my_db",
-						User:     "my_user",
-						Password: "my_pass",
-					},
-				},
-				AuthServices: server.AuthServiceConfigs{
-					"my-google-service": google.Config{
-						Name:     "my-google-service",
-						Kind:     google.AuthServiceKind,
-						ClientID: "my-client-id",
-					},
-					"other-google-service": google.Config{
-						Name:     "other-google-service",
-						Kind:     google.AuthServiceKind,
-						ClientID: "other-client-id",
-					},
-				},
-				Tools: server.ToolConfigs{
-					"example_tool": postgressql.Config{
-						Name:         "example_tool",
-						Kind:         "postgres-sql",
-						Source:       "my-pg-instance",
-						Description:  "some description",
-						Statement:    "SELECT * FROM SQL_STATEMENT;\n",
-						AuthRequired: []string{"my-google-service"},
-						Parameters: []tools.Parameter{
-							tools.NewStringParameter("country", "some description"),
-							tools.NewIntParameterWithAuth("id", "user id", []tools.ParamAuthService{{Name: "my-google-service", Field: "user_id"}}),
-							tools.NewStringParameterWithAuth("email", "user email", []tools.ParamAuthService{{Name: "my-google-service", Field: "email"}, {Name: "other-google-service", Field: "other_email"}}),
-						},
-					},
-				},
-				Toolsets: server.ToolsetConfigs{
-					"example_toolset": tools.ToolsetConfig{
-						Name:      "example_toolset",
-						ToolNames: []string{"example_tool"},
-					},
-				},
-			},
-		},
-	}
-	for _, tc := range tcs {
-		t.Run(tc.description, func(t *testing.T) {
-			toolsFile, err := parseToolsFile(ctx, testutils.FormatYaml(tc.in))
-			if err != nil {
-				t.Fatalf("failed to parse input: %v", err)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Sources, toolsFile.Sources); diff != "" {
-				t.Fatalf("incorrect sources parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.AuthServices, toolsFile.AuthServices); diff != "" {
-				t.Fatalf("incorrect authServices parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Tools, toolsFile.Tools); diff != "" {
-				t.Fatalf("incorrect tools parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Toolsets, toolsFile.Toolsets); diff != "" {
-				t.Fatalf("incorrect tools parse: diff %v", diff)
-			}
-		})
-	}
-
-}
-
-func TestEnvVarReplacement(t *testing.T) {
-	ctx, err := testutils.ContextWithNewLogger()
-	os.Setenv("TestHeader", "ACTUAL_HEADER")
-	os.Setenv("API_KEY", "ACTUAL_API_KEY")
-	os.Setenv("clientId", "ACTUAL_CLIENT_ID")
-	os.Setenv("clientId2", "ACTUAL_CLIENT_ID_2")
-	os.Setenv("toolset_name", "ACTUAL_TOOLSET_NAME")
-	os.Setenv("cat_string", "cat")
-	os.Setenv("food_string", "food")
-
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	tcs := []struct {
-		description   string
-		in            string
-		wantToolsFile ToolsFile
-	}{
-		{
-			description: "file with env var example",
-			in: `
-			sources:
-				my-http-instance:
-					kind: http
-					baseUrl: http://test_server/
-					timeout: 10s
-					headers:
-						Authorization: ${TestHeader}
-					queryParams:
-						api-key: ${API_KEY}
-			authServices:
-				my-google-service:
-					kind: google
-					clientId: ${clientId}
-				other-google-service:
-					kind: google
-					clientId: ${clientId2}
-
-			tools:
-				example_tool:
-					kind: http
-					source: my-instance
-					method: GET
-					path: "search?name=alice&pet=${cat_string}"
-					description: some description
-					authRequired:
-						- my-google-auth-service
-						- other-auth-service
-					queryParams:
-						- name: country
-						  type: string
-						  description: some description
-						  authServices:
-							- name: my-google-auth-service
-							  field: user_id
-							- name: other-auth-service
-							  field: user_id
-					requestBody: |
-							{
-								"age": {{.age}},
-								"city": "{{.city}}",
-								"food": "${food_string}",
-								"other": "$OTHER"
-							}
-					bodyParams:
-						- name: age
-						  type: integer
-						  description: age num
-						- name: city
-						  type: string
-						  description: city string
-					headers:
-						Authorization: API_KEY
-						Content-Type: application/json
-					headerParams:
-						- name: Language
-						  type: string
-						  description: language string
-
-			toolsets:
-				${toolset_name}:
-					- example_tool
-			`,
-			wantToolsFile: ToolsFile{
-				Sources: server.SourceConfigs{
-					"my-http-instance": httpsrc.Config{
-						Name:           "my-http-instance",
-						Kind:           httpsrc.SourceKind,
-						BaseURL:        "http://test_server/",
-						Timeout:        "10s",
-						DefaultHeaders: map[string]string{"Authorization": "ACTUAL_HEADER"},
-						QueryParams:    map[string]string{"api-key": "ACTUAL_API_KEY"},
-					},
-				},
-				AuthServices: server.AuthServiceConfigs{
-					"my-google-service": google.Config{
-						Name:     "my-google-service",
-						Kind:     google.AuthServiceKind,
-						ClientID: "ACTUAL_CLIENT_ID",
-					},
-					"other-google-service": google.Config{
-						Name:     "other-google-service",
-						Kind:     google.AuthServiceKind,
-						ClientID: "ACTUAL_CLIENT_ID_2",
-					},
-				},
-				Tools: server.ToolConfigs{
-					"example_tool": http.Config{
-						Name:         "example_tool",
-						Kind:         "http",
-						Source:       "my-instance",
-						Method:       "GET",
-						Path:         "search?name=alice&pet=cat",
-						Description:  "some description",
-						AuthRequired: []string{"my-google-auth-service", "other-auth-service"},
-						QueryParams: []tools.Parameter{
-							tools.NewStringParameterWithAuth("country", "some description",
-								[]tools.ParamAuthService{{Name: "my-google-auth-service", Field: "user_id"},
-									{Name: "other-auth-service", Field: "user_id"}}),
-						},
-						RequestBody: `{
-  "age": {{.age}},
-  "city": "{{.city}}",
-  "food": "food",
-  "other": "$OTHER"
-}
-`,
-						BodyParams:   []tools.Parameter{tools.NewIntParameter("age", "age num"), tools.NewStringParameter("city", "city string")},
-						Headers:      map[string]string{"Authorization": "API_KEY", "Content-Type": "application/json"},
-						HeaderParams: []tools.Parameter{tools.NewStringParameter("Language", "language string")},
-					},
-				},
-				Toolsets: server.ToolsetConfigs{
-					"ACTUAL_TOOLSET_NAME": tools.ToolsetConfig{
-						Name:      "ACTUAL_TOOLSET_NAME",
-						ToolNames: []string{"example_tool"},
-					},
-				},
-			},
-		},
-	}
-	for _, tc := range tcs {
-		t.Run(tc.description, func(t *testing.T) {
-			toolsFile, err := parseToolsFile(ctx, testutils.FormatYaml(tc.in))
-			if err != nil {
-				t.Fatalf("failed to parse input: %v", err)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Sources, toolsFile.Sources); diff != "" {
-				t.Fatalf("incorrect sources parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.AuthServices, toolsFile.AuthServices); diff != "" {
-				t.Fatalf("incorrect authServices parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Tools, toolsFile.Tools); diff != "" {
-				t.Fatalf("incorrect tools parse: diff %v", diff)
-			}
-			if diff := cmp.Diff(tc.wantToolsFile.Toolsets, toolsFile.Toolsets); diff != "" {
-				t.Fatalf("incorrect tools parse: diff %v", diff)
-			}
-		})
-	}
-
 }
 
 // normalizeFilepaths is a helper function to allow same filepath formats for Mac and Windows.
@@ -1002,7 +569,7 @@ func TestResolveWatcherInputs(t *testing.T) {
 		wantWatchedFiles map[string]bool
 	}{
 		{
-			description:      "single tools file",
+			description:      "single config",
 			toolsFile:        "tools_folder/example_tools.yaml",
 			toolsFiles:       []string{},
 			toolsFolder:      "",
@@ -1010,8 +577,16 @@ func TestResolveWatcherInputs(t *testing.T) {
 			wantWatchedFiles: map[string]bool{"tools_folder/example_tools.yaml": true},
 		},
 		{
-			description:      "default tools file (root dir)",
+			description:      "default config (root dir)",
 			toolsFile:        "tools.yaml",
+			toolsFiles:       []string{},
+			toolsFolder:      "",
+			wantWatchDirs:    map[string]bool{".": true},
+			wantWatchedFiles: map[string]bool{"tools.yaml": true},
+		},
+		{
+			description:      "no config specified (root dir)",
+			toolsFile:        "",
 			toolsFiles:       []string{},
 			toolsFolder:      "",
 			wantWatchDirs:    map[string]bool{".": true},
@@ -1080,8 +655,12 @@ func TestResolveWatcherInputs(t *testing.T) {
 }
 
 // helper function for testing file detection in dynamic reloading
-func tmpFileWithCleanup(content []byte) (string, func(), error) {
-	f, err := os.CreateTemp("", "*")
+func tmpFileWithCleanup(t *testing.T, content []byte) (string, func(), error) {
+	dir := t.TempDir()
+	if evalDir, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = evalDir
+	}
+	f, err := os.CreateTemp(dir, "*")
 	if err != nil {
 		return "", nil, err
 	}
@@ -1106,9 +685,9 @@ func TestSingleEdit(t *testing.T) {
 	defer pw.Close()
 	defer pr.Close()
 
-	fileToWatch, cleanup, err := tmpFileWithCleanup([]byte("initial content"))
+	fileToWatch, cleanup, err := tmpFileWithCleanup(t, []byte("initial content"))
 	if err != nil {
-		t.Fatalf("error editing tools file %s", err)
+		t.Fatalf("error editing config %s", err)
 	}
 	defer cleanup()
 
@@ -1132,7 +711,7 @@ func TestSingleEdit(t *testing.T) {
 	watchedFiles := map[string]bool{cleanFileToWatch: true}
 	watchDirs := map[string]bool{watchDir: true}
 
-	go watchChanges(ctx, watchDirs, watchedFiles, mockServer)
+	go watchChanges(ctx, watchDirs, watchedFiles, mockServer, &internal.ToolboxOptions{})
 
 	// escape backslash so regex doesn't fail on windows filepaths
 	regexEscapedPathFile := strings.ReplaceAll(cleanFileToWatch, `\`, `\\\\*\\`)
@@ -1142,9 +721,9 @@ func TestSingleEdit(t *testing.T) {
 	regexEscapedPathDir = path.Clean(regexEscapedPathDir)
 
 	begunWatchingDir := regexp.MustCompile(fmt.Sprintf(`DEBUG "Added directory %s to watcher."`, regexEscapedPathDir))
-	_, err = testutils.WaitForString(ctx, begunWatchingDir, pr)
+	out, err := testutils.WaitForString(ctx, begunWatchingDir, pr)
 	if err != nil {
-		t.Fatalf("timeout or error waiting for watcher to start: %s", err)
+		t.Fatalf("timeout or error waiting for watcher to start: %s\noutput:\n%s", err, out)
 	}
 
 	err = os.WriteFile(fileToWatch, []byte("modification"), 0777)
@@ -1154,168 +733,549 @@ func TestSingleEdit(t *testing.T) {
 
 	// only check substring of DEBUG message due to some OS/editors firing different operations
 	detectedFileChange := regexp.MustCompile(fmt.Sprintf(`event detected in %s"`, regexEscapedPathFile))
-	_, err = testutils.WaitForString(ctx, detectedFileChange, pr)
+	out, err = testutils.WaitForString(ctx, detectedFileChange, pr)
 	if err != nil {
-		t.Fatalf("timeout or error waiting for file to detect write: %s", err)
+		t.Fatalf("timeout or error waiting for file to detect write: %s\noutput:\n%s", err, out)
 	}
 }
 
-func TestPrebuiltTools(t *testing.T) {
-	alloydb_config, _ := prebuiltconfigs.Get("alloydb-postgres")
-	bigquery_config, _ := prebuiltconfigs.Get("bigquery")
-	cloudsqlpg_config, _ := prebuiltconfigs.Get("cloud-sql-postgres")
-	cloudsqlmysql_config, _ := prebuiltconfigs.Get("cloud-sql-mysql")
-	cloudsqlmssql_config, _ := prebuiltconfigs.Get("cloud-sql-mssql")
-	postgresconfig, _ := prebuiltconfigs.Get("postgres")
-	spanner_config, _ := prebuiltconfigs.Get("spanner")
-	spannerpg_config, _ := prebuiltconfigs.Get("spanner-postgres")
-	ctx, err := testutils.ContextWithNewLogger()
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	tcs := []struct {
-		name        string
-		in          []byte
-		wantToolset server.ToolsetConfigs
+func TestMutuallyExclusiveFlags(t *testing.T) {
+	testCases := []struct {
+		desc      string
+		args      []string
+		errString string
 	}{
 		{
-			name: "alloydb prebuilt tools",
-			in:   alloydb_config,
-			wantToolset: server.ToolsetConfigs{
-				"alloydb-postgres-database-tools": tools.ToolsetConfig{
-					Name:      "alloydb-postgres-database-tools",
-					ToolNames: []string{"execute_sql", "list_tables"},
-				},
-			},
+			desc:      "--config and --configs",
+			args:      []string{"--config", "my.yaml", "--configs", "a.yaml,b.yaml"},
+			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config configs] were all set",
 		},
 		{
-			name: "bigquery prebuilt tools",
-			in:   bigquery_config,
-			wantToolset: server.ToolsetConfigs{
-				"bigquery-database-tools": tools.ToolsetConfig{
-					Name:      "bigquery-database-tools",
-					ToolNames: []string{"execute_sql", "get_dataset_info", "get_table_info", "list_dataset_ids", "list_table_ids"},
-				},
-			},
-		},
-		{
-			name: "cloudsqlpg prebuilt tools",
-			in:   cloudsqlpg_config,
-			wantToolset: server.ToolsetConfigs{
-				"cloud-sql-postgres-database-tools": tools.ToolsetConfig{
-					Name:      "cloud-sql-postgres-database-tools",
-					ToolNames: []string{"execute_sql", "list_tables"},
-				},
-			},
-		},
-		{
-			name: "cloudsqlmysql prebuilt tools",
-			in:   cloudsqlmysql_config,
-			wantToolset: server.ToolsetConfigs{
-				"cloud-sql-mysql-database-tools": tools.ToolsetConfig{
-					Name:      "cloud-sql-mysql-database-tools",
-					ToolNames: []string{"execute_sql", "list_tables"},
-				},
-			},
-		},
-		{
-			name: "cloudsqlmssql prebuilt tools",
-			in:   cloudsqlmssql_config,
-			wantToolset: server.ToolsetConfigs{
-				"cloud-sql-mssql-database-tools": tools.ToolsetConfig{
-					Name:      "cloud-sql-mssql-database-tools",
-					ToolNames: []string{"execute_sql", "list_tables"},
-				},
-			},
-		},
-		{
-			name: "postgres prebuilt tools",
-			in:   postgresconfig,
-			wantToolset: server.ToolsetConfigs{
-				"postgres-database-tools": tools.ToolsetConfig{
-					Name:      "postgres-database-tools",
-					ToolNames: []string{"execute_sql", "list_tables"},
-				},
-			},
-		},
-		{
-			name: "spanner prebuilt tools",
-			in:   spanner_config,
-			wantToolset: server.ToolsetConfigs{
-				"spanner-database-tools": tools.ToolsetConfig{
-					Name:      "spanner-database-tools",
-					ToolNames: []string{"execute_sql", "execute_sql_dql", "list_tables"},
-				},
-			},
-		},
-		{
-			name: "spanner pg prebuilt tools",
-			in:   spannerpg_config,
-			wantToolset: server.ToolsetConfigs{
-				"spanner-postgres-database-tools": tools.ToolsetConfig{
-					Name:      "spanner-postgres-database-tools",
-					ToolNames: []string{"execute_sql", "execute_sql_dql", "list_tables"},
-				},
-			},
+			desc:      "--config-folder and --configs",
+			args:      []string{"--config-folder", "./", "--configs", "a.yaml,b.yaml"},
+			errString: "if any flags in the group [config configs config-folder tools-file tools-files tools-folder] are set none of the others can be; [config-folder configs] were all set",
 		},
 	}
 
-	for _, tc := range tcs {
-		t.Run(tc.name, func(t *testing.T) {
-			toolsFile, err := parseToolsFile(ctx, tc.in)
-			if err != nil {
-				t.Fatalf("failed to parse input: %v", err)
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			buf := new(bytes.Buffer)
+			opts := internal.NewToolboxOptions(internal.WithIOStreams(buf, buf))
+			cmd := NewCommand(opts)
+			cmd.SetArgs(tc.args)
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected an error but got none")
 			}
-			if diff := cmp.Diff(tc.wantToolset, toolsFile.Toolsets); diff != "" {
-				t.Fatalf("incorrect tools parse: diff %v", diff)
+			if !strings.Contains(err.Error(), tc.errString) {
+				t.Errorf("expected error message to contain %q, but got %q", tc.errString, err.Error())
 			}
 		})
 	}
 }
 
-func TestUpdateLogLevel(t *testing.T) {
-	tcs := []struct {
-		desc     string
-		stdio    bool
-		logLevel string
-		want     bool
+func TestFileLoadingErrors(t *testing.T) {
+	t.Run("non-existent config", func(t *testing.T) {
+		buf := new(bytes.Buffer)
+		opts := internal.NewToolboxOptions(internal.WithIOStreams(buf, buf))
+		cmd := NewCommand(opts)
+		// Use a file that is guaranteed not to exist
+		nonExistentFile := filepath.Join(t.TempDir(), "non-existent-tools.yaml")
+		cmd.SetArgs([]string{"--config", nonExistentFile})
+
+		err := cmd.Execute()
+		if err == nil {
+			t.Fatal("expected an error for non-existent file but got none")
+		}
+		if !strings.Contains(err.Error(), "unable to read config") {
+			t.Errorf("expected error about reading file, but got: %v", err)
+		}
+	})
+
+	t.Run("non-existent config-folder", func(t *testing.T) {
+		buf := new(bytes.Buffer)
+		opts := internal.NewToolboxOptions(internal.WithIOStreams(buf, buf))
+		cmd := NewCommand(opts)
+		nonExistentFolder := filepath.Join(t.TempDir(), "non-existent-folder")
+		cmd.SetArgs([]string{"--config-folder", nonExistentFolder})
+
+		err := cmd.Execute()
+		if err == nil {
+			t.Fatal("expected an error for non-existent folder but got none")
+		}
+		if !strings.Contains(err.Error(), "unable to access config folder") {
+			t.Errorf("expected error about accessing folder, but got: %v", err)
+		}
+	})
+}
+
+func TestPrebuiltAndCustomTools(t *testing.T) {
+	t.Setenv("SQLITE_DATABASE", "\":memory:\"")
+	// Setup custom config
+	customContent := `
+kind: tool
+name: custom_tool
+type: http
+source: my-http
+method: GET
+path: /
+description: "A custom tool for testing"
+---
+kind: source
+name: my-http
+type: http
+baseUrl: http://example.com
+`
+	customFile := filepath.Join(t.TempDir(), "custom.yaml")
+	if err := os.WriteFile(customFile, []byte(customContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tool Conflict File
+	// SQLite prebuilt has a tool named 'list_tables'
+	toolConflictContent := `
+kind: tool
+name: list_tables
+type: http
+source: my-http
+method: GET
+path: /
+description: "Conflicting tool"
+---
+kind: source
+name: my-http
+type: http
+baseUrl: http://example.com
+`
+	toolConflictFile := filepath.Join(t.TempDir(), "tool_conflict.yaml")
+	if err := os.WriteFile(toolConflictFile, []byte(toolConflictContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Source Conflict File
+	// SQLite prebuilt has a source named 'sqlite-source'
+	sourceConflictContent := `
+kind: source
+name: sqlite-source
+type: http
+baseUrl: http://example.com
+---
+kind: tool
+name: dummy_tool
+type: http
+source: sqlite-source
+method: GET
+path: /
+description: "Dummy"
+`
+	sourceConflictFile := filepath.Join(t.TempDir(), "source_conflict.yaml")
+	if err := os.WriteFile(sourceConflictFile, []byte(sourceConflictContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Toolset Conflict File
+	// SQLite prebuilt has a toolset named 'sqlite_database_tools'
+	toolsetConflictContent := `
+kind: source
+name: dummy-src
+type: http
+baseUrl: http://example.com
+---
+kind: tool
+name: dummy_tool
+type: http
+source: dummy-src
+method: GET
+path: /
+description: "Dummy"
+---
+kind: toolset
+name: sqlite_database_tools
+tools:
+- dummy_tool
+`
+	toolsetConflictFile := filepath.Join(t.TempDir(), "toolset_conflict.yaml")
+	if err := os.WriteFile(toolsetConflictFile, []byte(toolsetConflictContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	testCases := []struct {
+		desc      string
+		args      []string
+		wantErr   bool
+		errString string
+		cfgCheck  func(server.ServerConfig) error
 	}{
 		{
-			desc:     "no stdio",
-			stdio:    false,
-			logLevel: "info",
-			want:     false,
+			desc:    "success mixed",
+			args:    []string{"--prebuilt", "sqlite", "--config", customFile},
+			wantErr: false,
+			cfgCheck: func(cfg server.ServerConfig) error {
+				if _, ok := cfg.ToolConfigs["custom_tool"]; !ok {
+					return fmt.Errorf("custom tool not found")
+				}
+				if _, ok := cfg.ToolConfigs["list_tables"]; !ok {
+					return fmt.Errorf("prebuilt tool 'list_tables' not found")
+				}
+				return nil
+			},
 		},
 		{
-			desc:     "stdio with info log",
-			stdio:    true,
-			logLevel: "info",
-			want:     true,
+			desc:      "sqlite called twice error",
+			args:      []string{"--prebuilt", "sqlite", "--prebuilt", "sqlite"},
+			wantErr:   true,
+			errString: "resource conflicts detected",
 		},
 		{
-			desc:     "stdio with debug log",
-			stdio:    true,
-			logLevel: "debug",
-			want:     true,
+			desc:      "tool conflict error",
+			args:      []string{"--prebuilt", "sqlite", "--config", toolConflictFile},
+			wantErr:   true,
+			errString: "resource conflicts detected",
 		},
 		{
-			desc:     "stdio with warn log",
-			stdio:    true,
-			logLevel: "warn",
-			want:     false,
+			desc:      "source conflict error",
+			args:      []string{"--prebuilt", "sqlite", "--config", sourceConflictFile},
+			wantErr:   true,
+			errString: "resource conflicts detected",
 		},
 		{
-			desc:     "stdio with error log",
-			stdio:    true,
-			logLevel: "error",
-			want:     false,
+			desc:      "toolset conflict error",
+			args:      []string{"--prebuilt", "sqlite", "--config", toolsetConflictFile},
+			wantErr:   true,
+			errString: "resource conflicts detected",
+		},
+		{
+			desc:    "success toolset filtering",
+			args:    []string{"--prebuilt", "sqlite/sqlite_database_tools"},
+			wantErr: false,
+			cfgCheck: func(cfg server.ServerConfig) error {
+				if _, ok := cfg.ToolConfigs["execute_sql"]; !ok {
+					return fmt.Errorf("expected tool 'execute_sql' not found")
+				}
+				if _, ok := cfg.ToolConfigs["list_tables"]; !ok {
+					return fmt.Errorf("expected tool 'list_tables' not found")
+				}
+				if len(cfg.ToolConfigs) != 2 {
+					return fmt.Errorf("expected exactly 2 tools, got %d", len(cfg.ToolConfigs))
+				}
+				if _, ok := cfg.GroupConfigs["sqlite_database_tools"]; !ok {
+					return fmt.Errorf("expected group 'sqlite_database_tools' not found")
+				}
+				// Legacy toolsets are folded into groups, and the default nameless
+				// collection is seeded later as a derived group, so only the named
+				// group remains in the parsed config.
+				if len(cfg.GroupConfigs) != 1 {
+					var names []string
+					for k := range cfg.GroupConfigs {
+						names = append(names, k)
+					}
+					return fmt.Errorf("expected exactly 1 group, got %d: %v", len(cfg.GroupConfigs), names)
+				}
+				return nil
+			},
+		},
+		{
+			desc:      "toolset not found error",
+			args:      []string{"--prebuilt", "sqlite/nonexistent"},
+			wantErr:   true,
+			errString: "toolset 'nonexistent' not found in prebuilt configuration 'sqlite'",
 		},
 	}
-	for _, tc := range tcs {
+
+	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
-			got := updateLogLevel(tc.stdio, tc.logLevel)
-			if got != tc.want {
-				t.Fatalf("incorrect indication to update log level: got %t, want %t", got, tc.want)
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+
+			_, opts, output, err := invokeCommandWithContext(ctx, tc.args)
+
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error but got none")
+				}
+				if !strings.Contains(err.Error(), tc.errString) {
+					t.Errorf("expected error message to contain %q, but got %q", tc.errString, err.Error())
+				}
+			} else {
+				if err != nil && err != context.DeadlineExceeded && err != context.Canceled {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !strings.Contains(output, "Server ready to serve!") {
+					t.Errorf("server did not start successfully (no ready message found). Output:\n%s", output)
+				}
+				if tc.cfgCheck != nil {
+					if err := tc.cfgCheck(opts.Cfg); err != nil {
+						t.Errorf("config check failed: %v. Output:\n%s", err, output)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDefaultConfigBehavior(t *testing.T) {
+	t.Setenv("SQLITE_DATABASE", "\":memory:\"")
+	testCases := []struct {
+		desc      string
+		args      []string
+		expectRun bool
+		errString string
+	}{
+		{
+			desc:      "no flags (defaults to tools.yaml)",
+			args:      []string{},
+			expectRun: false,
+			errString: "tools.yaml", // Expect error because tools.yaml doesn't exist in test env
+		},
+		{
+			desc:      "prebuilt only (skips tools.yaml)",
+			args:      []string{"--prebuilt", "sqlite"},
+			expectRun: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			_, _, output, err := invokeCommandWithContext(ctx, tc.args)
+
+			if tc.expectRun {
+				if err != nil && err != context.DeadlineExceeded && err != context.Canceled {
+					t.Fatalf("expected server start, got error: %v", err)
+				}
+				// Verify it actually started
+				if !strings.Contains(output, "Server ready to serve!") {
+					t.Errorf("server did not start successfully (no ready message found). Output:\n%s", output)
+				}
+			} else {
+				if err == nil {
+					t.Fatalf("expected error reading default file, got nil")
+				}
+				if !strings.Contains(err.Error(), tc.errString) {
+					t.Errorf("expected error message to contain %q, but got %q", tc.errString, err.Error())
+				}
+			}
+		})
+	}
+}
+
+func TestSubcommandWiring(t *testing.T) {
+	buf := new(bytes.Buffer)
+	opts := internal.NewToolboxOptions(internal.WithIOStreams(buf, buf))
+	baseCmd := NewCommand(opts)
+
+	tests := []struct {
+		args         []string
+		expectedName string
+	}{
+		{[]string{"invoke"}, "invoke"},
+		{[]string{"skills-generate"}, "skills-generate"},
+		{[]string{"serve"}, "serve"},
+	}
+
+	for _, tc := range tests {
+		// Find returns the Command struct and the remaining args
+		cmd, _, err := baseCmd.Find(tc.args)
+
+		if err != nil {
+			t.Fatalf("Failed to find command %v: %v", tc.args, err)
+		}
+
+		if cmd.Name() != tc.expectedName {
+			t.Errorf("Expected command name %q, got %q", tc.expectedName, cmd.Name())
+		}
+	}
+}
+
+func TestIgnoreUnknownToolsFlag(t *testing.T) {
+	invalidContent := `
+kind: tool
+name: invalid_tool
+type: unregistered-tool-type
+source: my-http
+description: "A tool with unregistered type"
+---
+kind: source
+name: my-http
+type: http
+baseUrl: http://example.com
+`
+	invalidFile := filepath.Join(t.TempDir(), "invalid.yaml")
+	if err := os.WriteFile(invalidFile, []byte(invalidContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("without ignore flag fails", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, _, _, err := invokeCommandWithContext(ctx, []string{"--config", invalidFile})
+		if err == nil {
+			t.Fatalf("expected error due to unregistered tool type, got nil")
+		}
+		if !strings.Contains(err.Error(), "unknown tool type") {
+			t.Errorf("expected error containing 'unknown tool type', got: %v", err)
+		}
+	})
+
+	t.Run("with ignore flag succeeds and skips tool", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, opts, output, err := invokeCommandWithContext(ctx, []string{"--config", invalidFile, "--ignore-unknown-tools"})
+		if err != nil && err != context.DeadlineExceeded && err != context.Canceled {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(output, "Server ready to serve!") {
+			t.Errorf("server did not start successfully. Output:\n%s", output)
+		}
+		if _, ok := opts.Cfg.ToolConfigs["invalid_tool"]; ok {
+			t.Errorf("expected 'invalid_tool' to be skipped and filtered out, but it was found in ToolConfigs")
+		}
+	})
+}
+
+func TestMCPAuthEnableAPIClashCLI(t *testing.T) {
+	tempDir := t.TempDir()
+	configFile := filepath.Join(tempDir, "config.yaml")
+	configContent := `
+authServices:
+  generic1:
+    type: generic
+    audience: aud
+    mcpEnabled: true
+    authorizationServer: https://example.com/oauth
+`
+	if err := os.WriteFile(configFile, []byte(configContent), 0644); err != nil {
+		t.Fatalf("failed to write temp config file: %v", err)
+	}
+
+	buf := new(bytes.Buffer)
+	opts := internal.NewToolboxOptions(internal.WithIOStreams(buf, buf))
+	cmd := NewCommand(opts)
+	cmd.SetArgs([]string{"--config", configFile, "--enable-api"})
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected error when running with MCP Auth and --enable-api, got nil")
+	}
+	if !strings.Contains(err.Error(), "MCP Auth cannot be enabled together with the legacy HTTP API") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestBigtablePrebuiltCLI(t *testing.T) {
+	t.Run("missing BIGTABLE_PROJECT fails", func(t *testing.T) {
+		os.Unsetenv("BIGTABLE_PROJECT")
+		t.Setenv("BIGTABLE_INSTANCE", "test-instance")
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, _, _, err := invokeCommandWithContext(ctx, []string{"--prebuilt", "bigtable"})
+		if err == nil {
+			t.Fatal("expected error when BIGTABLE_PROJECT is unset, got nil")
+		}
+		if !strings.Contains(err.Error(), "BIGTABLE_PROJECT") {
+			t.Errorf("expected error message to mention BIGTABLE_PROJECT, got: %v", err)
+		}
+	})
+
+	t.Run("missing BIGTABLE_INSTANCE fails", func(t *testing.T) {
+		t.Setenv("BIGTABLE_PROJECT", "test-project")
+		os.Unsetenv("BIGTABLE_INSTANCE")
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, _, _, err := invokeCommandWithContext(ctx, []string{"--prebuilt", "bigtable"})
+		if err == nil {
+			t.Fatal("expected error when BIGTABLE_INSTANCE is unset, got nil")
+		}
+		if !strings.Contains(err.Error(), "BIGTABLE_INSTANCE") {
+			t.Errorf("expected error message to mention BIGTABLE_INSTANCE, got: %v", err)
+		}
+	})
+
+	t.Setenv("BIGTABLE_PROJECT", "test-project")
+	t.Setenv("BIGTABLE_INSTANCE", "test-instance")
+	t.Setenv("BIGTABLE_EMULATOR_HOST", "localhost:8086")
+
+	testCases := []struct {
+		desc         string
+		args         []string
+		wantErr      bool
+		errString    string
+		wantTools    int
+		wantGroups   []string
+		mustHaveTool string
+	}{
+		{
+			desc:         "full bigtable prebuilt loads all 27 tools and 3 groups",
+			args:         []string{"--prebuilt", "bigtable"},
+			wantTools:    27,
+			wantGroups:   []string{"admin", "data", "views"},
+			mustHaveTool: "execute_sql",
+		},
+		{
+			desc:         "bigtable/admin group loads 10 admin tools",
+			args:         []string{"--prebuilt", "bigtable/admin"},
+			wantTools:    10,
+			wantGroups:   []string{"admin"},
+			mustHaveTool: "create_instance",
+		},
+		{
+			desc:         "bigtable/data group loads 7 data tools",
+			args:         []string{"--prebuilt", "bigtable/data"},
+			wantTools:    7,
+			wantGroups:   []string{"data"},
+			mustHaveTool: "list_schemas",
+		},
+		{
+			desc:         "bigtable/views group loads 10 view tools",
+			args:         []string{"--prebuilt", "bigtable/views"},
+			wantTools:    10,
+			wantGroups:   []string{"views"},
+			mustHaveTool: "create_logical_view",
+		},
+		{
+			desc:      "nonexistent bigtable group fails",
+			args:      []string{"--prebuilt", "bigtable/nonexistent"},
+			wantErr:   true,
+			errString: "toolset 'nonexistent' not found in prebuilt configuration 'bigtable'",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+
+			_, opts, output, err := invokeCommandWithContext(ctx, tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error but got nil")
+				}
+				if !strings.Contains(err.Error(), tc.errString) {
+					t.Errorf("expected error containing %q, got %q", tc.errString, err.Error())
+				}
+				return
+			}
+
+			if err != nil && err != context.DeadlineExceeded && err != context.Canceled {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(output, "Server ready to serve!") {
+				t.Errorf("server did not start successfully. Output:\n%s", output)
+			}
+			if _, ok := opts.Cfg.SourceConfigs["bigtable-source"]; !ok {
+				t.Errorf("expected source 'bigtable-source' in SourceConfigs")
+			}
+			if len(opts.Cfg.ToolConfigs) != tc.wantTools {
+				t.Errorf("expected %d tools in ToolConfigs, got %d", tc.wantTools, len(opts.Cfg.ToolConfigs))
+			}
+			if _, ok := opts.Cfg.ToolConfigs[tc.mustHaveTool]; !ok {
+				t.Errorf("expected tool %q in ToolConfigs, not found", tc.mustHaveTool)
+			}
+			for _, grp := range tc.wantGroups {
+				if _, ok := opts.Cfg.GroupConfigs[grp]; !ok {
+					t.Errorf("expected group %q in GroupConfigs, not found", grp)
+				}
 			}
 		})
 	}
